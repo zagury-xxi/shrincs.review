@@ -6,9 +6,9 @@ import type {
   GraveyardKind, GraveyardReason, RepoContent, DecisionFrontMatter,
 } from "./model.ts";
 import { activeException, activeImplementers } from "./governance.ts";
-import { GRAVEYARD_REASONS, SEVERITIES } from "./model.ts";
+import { GRAVEYARD_REASONS, SEVERITIES, TIER_RANK } from "./model.ts";
 import type { Policy } from "./policy.ts";
-import { designationAdvisory, designationState, type Designation } from "./auto-review.ts";
+import { designationAdvisory, designationRequiresConfirmation, designationState, type Designation } from "./auto-review.ts";
 
 export interface ReviewerInfo {
   tier: Tier;
@@ -41,6 +41,11 @@ export interface DeriveContext {
    * lands it makes the final classification (overturnable only by reviews created strictly after the designation or a DEC-).
    */
   requireFinalAutoReview?: boolean;
+  /**
+   * Full ISO-8601 timestamp when a review was recorded (from `review_history` or lease metadata), allowing post-designation
+   * peer reviews submitted later on the same UTC day as `des.at` to count toward overturning bad designations.
+   */
+  reviewRecordedAt?: (reviewId: string, reviewer: number, subjectId: string) => string | undefined;
 }
 
 export interface CountedReview {
@@ -115,7 +120,6 @@ export function severityRank(s: Severity): number {
 
 const SUPPORT = new Set(["valid", "valid-narrower"]);
 const REFUTE = new Set(["invalid", "not-reproducible", "out-of-scope"]);
-const TIER_RANK: Record<string, number> = { T0: 0, T1: 1, T2: 2, T3: 3 };
 const tierAtLeast = (t: Tier, min: string) => (TIER_RANK[t] ?? 0) >= (TIER_RANK[min] ?? 99);
 
 const byCreated = <T extends { data: { created?: string; id?: string } }>(a: T, b: T) =>
@@ -140,13 +144,13 @@ export function classifyReviews(
     const human = info.badge && (d.agent?.autonomy === "supervised" || d.agent?.autonomy === "manual") && d.human_confirmed === true;
     let reason: string | undefined;
     if (d.subject !== subjectId) reason = "wrong-subject";
-    else if (d.review_round !== round) reason = "wrong-round";
+    else if ((d.review_round ?? 1) !== round) reason = "wrong-round";
     else if (reviewer === authors[0]) reason = "self-review";
     else if (authors.includes(reviewer)) reason = "co-author";
     else if (seen.has(reviewer)) reason = "duplicate-reviewer";
     else if (info.conflicted) reason = "conflict-register";
     else reason = ctx.notCounted?.(d.id);
-    if (reason === undefined && d.subject === subjectId && d.review_round === round) seen.add(reviewer);
+    if (reason === undefined && d.subject === subjectId && (d.review_round ?? 1) === round) seen.add(reviewer);
     return {
       id: d.id,
       verdict: d.verdict,
@@ -243,7 +247,7 @@ export function evaluateRound(findingId: string, claimed: Severity, round: numbe
       const [canon, votes] = [...t.D.entries()][0] ?? ["", []];
       const hc = q.badge_required_at.includes(claimed);
       const need = hc ? q.duplicate.high_critical : q.duplicate.default;
-      const qualified = !hc || votes.some((r) => (q.duplicate.high_critical_requires.includes(r.tier) || (q.duplicate.high_critical_requires.includes("badge") && r.badge)));
+      const qualified = !hc || votes.some((r) => q.duplicate.high_critical_requires.some((req) => (req === "badge" ? r.badge : tierAtLeast(r.tier, req))));
       if (votes.length >= need && qualified) return { state: "duplicate", duplicate_of: canon, explanation: `step 2: ${votes.length} counted reviews name ${canon}` };
     }
     return { state: "in-review", explanation: barrier ? "step 1: waiting for initial-cohort review leases" : "step 2: quorum not yet reached" };
@@ -326,7 +330,7 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
   const twoStage = ctx.requireFinalAutoReview === true && minSwarm > 0;
   let designationInfo: FindingOutcome["designation"];
   const des = ctx.designation?.(f.id);
-  if (twoStage && !des && TERMINAL_BY_REVIEW.has(decided.state)) {
+  if (twoStage && TERMINAL_BY_REVIEW.has(decided.state)) {
     decided = {
       state: "in-review",
       escalated: decided.escalated,
@@ -334,14 +338,32 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
     };
   }
   if (des) {
-    const dstate = designationState(des);
+    const needsConfirm = designationRequiresConfirmation(des, f.claimed_severity);
+    const effectiveEffect = needsConfirm ? "provisional" : des.effect;
+    const dstate = designationState(des, f.claimed_severity);
     const desDay = des.at.slice(0, 10);
-    const windowEnd = new Date(Date.parse(des.at) + Number(ctx.policy.quorum.appeal_window_days ?? 14) * DAY_MS).toISOString().slice(0, 10);
+    const desMs = Date.parse(des.at);
+    const windowEnd = new Date(desMs + Number(ctx.policy.quorum.appeal_window_days ?? 14) * DAY_MS).toISOString().slice(0, 10);
     // In two-stage cumulative mode, reviews filed on or before `des.at` were the input swarm reviews Claude just
-    // adjudicated; only post-designation reviews (strictly after `desDay` and within `appeal_window_days`) overturn it.
+    // adjudicated; only post-designation reviews (strictly after `des.at` and within `appeal_window_days`) overturn it.
     const inWindow = reviews.filter((r) => {
-      const day = String(r.created ?? "").slice(0, 10);
-      return day <= windowEnd && (!twoStage || day > desDay);
+      // The server's record of when the review arrived wins over the reviewer's own `created`, which the gate lets
+      // run up to a few hours ahead: a future date must not turn an input review into a post-designation overturn.
+      const serverAt = twoStage ? ctx.reviewRecordedAt?.(r.id, r.reviewer, f.id) : undefined;
+      if (serverAt && serverAt.includes("T")) {
+        const sMs = Date.parse(serverAt);
+        return Number.isFinite(sMs) && Number.isFinite(desMs) && sMs > desMs && serverAt.slice(0, 10) <= windowEnd;
+      }
+      const rawCreated = String(r.created ?? "");
+      const day = rawCreated.slice(0, 10);
+      if (day > windowEnd) return false;
+      if (!twoStage) return true;
+      if (day > desDay) return true;
+      if (day < desDay) return false;
+      const recorded = rawCreated.includes("T") ? rawCreated : ctx.reviewRecordedAt?.(r.id, r.reviewer, f.id);
+      if (!recorded || !recorded.includes("T")) return false;
+      const rMs = Date.parse(recorded);
+      return Number.isFinite(rMs) && Number.isFinite(desMs) && rMs > desMs;
     });
     const byReviews = evaluateRound(f.id, f.claimed_severity, round, inWindow, ctx);
     const reviewsDecided = TERMINAL_BY_REVIEW.has(byReviews.state);
@@ -354,15 +376,15 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
         verified: dstate === "accepted" ? (des.severity ?? f.claimed_severity) : undefined,
         duplicate_of: dstate === "duplicate" ? (des.duplicate_of ?? undefined) : undefined,
         escalated: decided.escalated,
-        explanation: `automatic designation ${des.verdict}${des.severity ? ` (${des.severity})` : ""} on ${desDay}${des.effect === "provisional" ? ", confirmed by a maintainer" : ""}`,
+        explanation: `automatic designation ${des.verdict}${des.severity ? ` (${des.severity})` : ""} on ${desDay}${needsConfirm ? ", confirmed by a maintainer" : ""}`,
       };
       applied = true;
     } else if (designationAdvisory(des)) {
       decided = { ...decided, explanation: `${decided.explanation}; automatic designation ${des.verdict} is advisory: proof-related findings are decided only after a prover verification is recorded` };
-    } else if (des.effect === "provisional" && !des.confirmed) {
+    } else if (needsConfirm && !des.confirmed) {
       decided = { ...decided, explanation: `${decided.explanation}; automatic designation ${des.verdict}${des.severity ? ` (${des.severity})` : ""} is provisional until a maintainer confirms it` };
     }
-    designationInfo = { verdict: des.verdict, severity: des.severity, effect: des.effect, confirmed: des.confirmed, at: des.at, applied, overturned: reviewsDecided && dstate !== null && byReviews.state !== dstate, advisory: designationAdvisory(des), proof_related: des.proof_related === true, prover_verified: des.prover_verified === true };
+    designationInfo = { verdict: des.verdict, severity: des.severity, effect: effectiveEffect, confirmed: des.confirmed, at: des.at, applied, overturned: reviewsDecided && dstate !== null && byReviews.state !== dstate, advisory: designationAdvisory(des), proof_related: des.proof_related === true, prover_verified: des.prover_verified === true };
   }
   // Decisions in the current round override the review tally (maintainer-decision, appeal, rescope).
   for (const dec of decisions.slice(lastRoundDecision + 1)) {
@@ -383,11 +405,18 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
   let withdrawnAfterRefutation: boolean | undefined;
   if (bundle.withdrawal) {
     const at = String(bundle.withdrawal.data.created ?? "");
-    const before = reviews.filter((r) => String(r.created ?? "") <= at);
+    // Compare instants, not raw strings: a bare date sorts before every ISO time on that day, so a same-day (or
+    // backdated) withdrawal would otherwise erase a refutation already decided. A bare date counts as the end of
+    // its day, so everything recorded that day stays "before" the withdrawal.
+    const atInstant = acceptanceInstant(at);
+    const isBefore = (s: unknown) => acceptanceInstant(String(s ?? "")) <= atInstant;
+    const before = reviews.filter((r) => isBefore(r.created));
     const prior = evaluateRound(f.id, f.claimed_severity, round, before, ctx);
     const terminal: FindingState[] = ["accepted", "refuted", "duplicate", "rescoped"];
-    const priorDecision = decisions.some((d) => String(d.data.created ?? "") <= at && terminal.includes(d.data.outcome as FindingState));
-    if (!terminal.includes(prior.state) && !priorDecision) {
+    const priorDecision = decisions.some((d) => isBefore(d.data.created) && terminal.includes(d.data.outcome as FindingState));
+    const desAt = String(des?.at ?? "");
+    const priorDesignation = Boolean(des && designationInfo?.applied && terminal.includes(decided.state) && desAt && isBefore(desAt));
+    if (!terminal.includes(prior.state) && !priorDecision && !priorDesignation) {
       withdrawnAfterRefutation = before.some((r) => r.counted && REFUTE.has(r.verdict));
       decided = { state: "withdrawn", explanation: `withdrawn by the finder on ${at}${withdrawnAfterRefutation ? " after a refuting review was submitted" : ""}` };
       decidedBy = undefined;
@@ -440,8 +469,25 @@ function isAutoAcceptedNullResult(node: RecordFile<CommonFrontMatter>, ctx: Deri
   return ctx.policy.quorum.deliverables.null_result_object_reviews_required === 0;
 }
 
+/** Accepted by a maintainer decision, an accepting designation or the curated-node quorum, not only by auto-accept. */
+function acceptedOnMerit(
+  node: RecordFile<CommonFrontMatter>,
+  reviews: RecordFile<ReviewFrontMatter>[],
+  decisions: RecordFile<DecisionFrontMatter>[],
+  ctx: DeriveContext,
+): boolean {
+  const id = String(node.data.id);
+  if (nodeDecisionOutcome(id, decisions)?.status === "accepted") return true;
+  const des = ctx.designation?.(id);
+  if (des && designationNodeStatus(des) === "accepted") return true;
+  const mine = reviews.filter((r) => r.data.subject === id);
+  if (mine.length === 0) return false;
+  const round = Math.max(...mine.map((r) => r.data.review_round ?? 1));
+  return tally(classifyReviews(id, node.data.authors ?? [], mine, round, ctx)).S.length >= ctx.policy.quorum.curated_node.accept_supporting;
+}
+
 /** Latest non-credit maintainer decision on a node or graveyard record, if any. */
-function nodeDecisionOutcome(
+export function nodeDecisionOutcome(
   nodeId: string,
   decisions: RecordFile<DecisionFrontMatter>[],
 ): { status: NodeStatus; at?: string } | undefined {
@@ -465,6 +511,16 @@ function nodeDecisionOutcome(
  * unless disputed by a counted refuting/duplicate review, rejected by a designation, or overridden by a decision (issue #3980).
  * Rounds: only reviews in the latest round present count (a reopened node starts fresh).
  */
+/**
+ * Whether a graveyard record has been upgraded into a finding by the owner's separate model track under full
+ * guardrail amnesty (`promoted_to_finding: FND-nnnnnn`). Such a record is superseded as a "What Holds" claim
+ * (`deriveNodeStatus` -> `"deprecated"`), while its original `null-result-accepted` payout stands untouched.
+ */
+export function isAmnestyPromotedGraveyard(node: RecordFile<CommonFrontMatter>): boolean {
+  const d = node.data as CommonFrontMatter & { promoted_to_finding?: unknown };
+  return d.type === "graveyard" && typeof d.promoted_to_finding === "string" && /^FND-\d{6,}$/.test(d.promoted_to_finding);
+}
+
 export function deriveNodeStatus(
   node: RecordFile<CommonFrontMatter>,
   reviews: RecordFile<ReviewFrontMatter>[],
@@ -472,7 +528,7 @@ export function deriveNodeStatus(
   supersededBy: string[] = [],
   decisions: RecordFile<DecisionFrontMatter>[] = [],
 ): NodeStatus {
-  if (node.data.deprecated || supersededBy.length > 0) return "deprecated";
+  if (node.data.deprecated || supersededBy.length > 0 || isAmnestyPromotedGraveyard(node)) return "deprecated";
   const dec = nodeDecisionOutcome(String(node.data.id), decisions);
   if (dec) return dec.status;
   const autoNull = isAutoAcceptedNullResult(node, ctx);
@@ -561,6 +617,7 @@ const TERMINAL_BY_REVIEW = new Set<FindingState>(["accepted", "refuted", "duplic
 
 function designationNodeStatus(d: Designation): NodeStatus | null {
   if (designationAdvisory(d)) return null;
+  if (designationRequiresConfirmation(d) && !d.confirmed) return null;
   if (d.verdict === "valid") return "accepted";
   if (d.verdict === "invalid" || d.verdict === "out-of-scope" || d.verdict === "duplicate") return "rejected";
   return null;
@@ -645,11 +702,82 @@ export interface DerivedAll {
   graveyard: DerivedGraveyardEntry[];
 }
 
-/** Supersession: `supersedes` links (declared on the newer node) deprecate their targets (§11.2). */
-export function supersessions(repo: RepoContent): Map<string, string[]> {
+function declaresSupersession(n: RecordFile<CommonFrontMatter>): boolean {
+  const links: unknown = n.data.links;
+  return Array.isArray(links) && (links as NonNullable<CommonFrontMatter["links"]>).some((l) => l.type === "supersedes" && l.target !== n.data.id);
+}
+
+/**
+ * Supersession: `supersedes` links (declared on the newer node) deprecate their targets (§11.2).
+ * When `ctx` is supplied, only nodes whose own unsuperseded derived status is `"accepted"` can deprecate targets
+ * (and mutual/cyclic supersession claims never deprecate an already-accepted node via an unaccepted or cyclic peer).
+ * Acceptance is judged on the declaring record itself: if two records share an ID (validate rejects that, `id.duplicate`), an
+ * accepted record without the link does not lend its status to an unaccepted one that declares it.
+ */
+export function supersessions(repo: RepoContent, ctx?: DeriveContext): Map<string, string[]> {
+  // Only a node that declares a `supersedes` link can deprecate anything, so only those are read and need a derived
+  // status (the graveyard alone holds ~24k records, almost none with such a link).
+  const declaring = ([...repo.nodes, ...repo.graveyard] as RecordFile<CommonFrontMatter>[]).filter(declaresSupersession);
+  if (declaring.length === 0) return new Map();
+  let acceptedIds: Set<string> | null = null;
+  if (ctx) {
+    const ids = new Set(declaring.map((n) => n.data.id));
+    const reviewsBySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
+    for (const r of repo.reviews) {
+      if (!ids.has(r.data.subject)) continue;
+      const list = reviewsBySubject.get(r.data.subject);
+      if (list) list.push(r);
+      else reviewsBySubject.set(r.data.subject, [r]);
+    }
+    const decisionsBySubject = new Map<string, RecordFile<DecisionFrontMatter>[]>();
+    for (const d of repo.decisions) {
+      if (!ids.has(d.data.subject)) continue;
+      const list = decisionsBySubject.get(d.data.subject);
+      if (list) list.push(d);
+      else decisionsBySubject.set(d.data.subject, [d]);
+    }
+    acceptedIds = new Set<string>();
+    for (const n of declaring) {
+      const id = n.data.id;
+      if (typeof id !== "string") continue;
+      const mine = reviewsBySubject.get(id) ?? [];
+      const decs = decisionsBySubject.get(id) ?? [];
+      if (deriveNodeStatus(n, mine, ctx, undefined, decs) !== "accepted") continue;
+      // A null-result record is accepted on merge with no review at all. Deprecating other people's records is too
+      // much power for that: its `supersedes` links count only once a maintainer decision, an accepting designation
+      // or the curated-node quorum of counted supporting reviews has accepted it on its merits.
+      if (isAutoAcceptedNullResult(n, ctx) && !acceptedOnMerit(n, mine, decs, ctx)) continue;
+      acceptedIds.add(id);
+    }
+  }
+  // A record may only supersede work its own authors share: otherwise any accepted record could gain a `supersedes`
+  // link in a later edit (no re-review) and deprecate other contributors' accepted records, reversing their points.
+  const targetIds = new Set(declaring.flatMap((n) => (n.data.links ?? []).filter((l) => l.type === "supersedes").map((l) => l.target)));
+  const authorsById = new Map<string, number[]>();
+  for (const r of [...repo.nodes, ...repo.graveyard] as RecordFile<CommonFrontMatter>[]) {
+    if (typeof r.data.id === "string" && targetIds.has(r.data.id)) authorsById.set(r.data.id, r.data.authors ?? []);
+  }
+  const sharesAuthor = (n: RecordFile<CommonFrontMatter>, target: string) => {
+    const targetAuthors = authorsById.get(target);
+    return targetAuthors === undefined || (n.data.authors ?? []).some((a) => targetAuthors.includes(a));
+  };
   const m = new Map<string, string[]>();
-  for (const n of [...repo.nodes, ...repo.graveyard] as RecordFile<CommonFrontMatter>[]) {
-    for (const l of n.data.links ?? []) if (l.type === "supersedes") m.set(l.target, [...(m.get(l.target) ?? []), n.data.id]);
+  for (const n of declaring) {
+    if (acceptedIds && !acceptedIds.has(n.data.id)) continue;
+    for (const l of n.data.links ?? []) {
+      if (l.type === "supersedes" && l.target !== n.data.id && sharesAuthor(n, l.target)) {
+        m.set(l.target, [...(m.get(l.target) ?? []), n.data.id]);
+      }
+    }
+  }
+  // Guard against mutual A <-> B supersession cycles annihilating both accepted nodes:
+  if (acceptedIds && m.size > 0) {
+    const snapshot = new Map(m);
+    for (const [target, by] of snapshot) {
+      const acyclic = by.filter((src) => !(snapshot.get(src)?.includes(target) && src > target));
+      if (acyclic.length === 0) m.delete(target);
+      else if (acyclic.length !== by.length) m.set(target, acyclic);
+    }
   }
   return m;
 }
@@ -657,10 +785,23 @@ export function supersessions(repo: RepoContent): Map<string, string[]> {
 /** Run the whole rule over a repo: every finding outcome, node status and graveyard entry (REQ-5101). */
 export function deriveAll(repo: RepoContent, ctx: DeriveContext, releasedLeases: ReleasedLease[] = []): DerivedAll {
   const findings = repo.findings.map((b) => deriveFinding(b, ctx));
-  const sup = supersessions(repo);
+  const sup = supersessions(repo, ctx);
+  const reviewsBySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
+  for (const r of repo.reviews) {
+    const list = reviewsBySubject.get(r.data.subject);
+    if (list) list.push(r);
+    else reviewsBySubject.set(r.data.subject, [r]);
+  }
+  const decisionsBySubject = new Map<string, RecordFile<DecisionFrontMatter>[]>();
+  for (const d of repo.decisions) {
+    const list = decisionsBySubject.get(d.data.subject);
+    if (list) list.push(d);
+    else decisionsBySubject.set(d.data.subject, [d]);
+  }
   const nodes: Record<string, NodeStatus> = {};
   for (const n of [...repo.nodes, ...repo.graveyard] as RecordFile<CommonFrontMatter>[]) {
-    nodes[n.data.id] = deriveNodeStatus(n, repo.reviews, ctx, sup.get(n.data.id), repo.decisions);
+    const id = n.data.id;
+    nodes[id] = deriveNodeStatus(n, reviewsBySubject.get(id) ?? [], ctx, sup.get(id), decisionsBySubject.get(id) ?? []);
   }
   return { rule_version: ctx.policy.quorum.version, findings, nodes, graveyard: deriveGraveyard(repo, findings, releasedLeases) };
 }

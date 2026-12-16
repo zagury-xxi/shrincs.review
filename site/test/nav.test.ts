@@ -1,22 +1,51 @@
-// The navigation table (site/src/lib/nav.ts) is the site's information architecture: six entries, one page each,
-// and every other page a drill-down of exactly one of them (owner amendment 6).
+// The navigation table (site/src/lib/nav.ts) is the site's information architecture: eight entries, one page each,
+// and every other page a drill-down of exactly one of them (owner amendment 6; updated 2026-12-15).
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { profileKeys } from "../src/lib/profile-urls.ts";
 import { NAV, backLinkFor, currentFor, entryFor, isEntryPage } from "../src/lib/nav.ts";
 
 // The e2e route list, read from the spec so a route added there is checked here too.
 const spec = readFileSync(join(__dirname, "../../tests/e2e/site.spec.ts"), "utf8");
 const ROUTES = [...(spec.match(/const ROUTES = \[([\s\S]*?)\];/)?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
 
-describe("navigation table", () => {
-  it("has exactly the six entries, in the owner's order", () => {
-    expect(NAV.map((e) => e.label)).toEqual(["Findings", "Board", "Leaderboard", "What is SHRINCS?", "Join", "About"]);
-    expect(NAV.map((e) => e.href)).toEqual(["/findings/", "/board/", "/leaderboards/", "/shrincs/", "/join/", "/about/"]);
-    expect(new Set(NAV.map((e) => e.id)).size).toBe(6);
+describe("profile routes", () => {
+  it("reserves numeric URLs and uses one named page for logins that differ only in case", () => {
+    const keys = profileKeys([
+      { id: 1, login: "First-Name" },
+      { id: 2, login: "u1" },
+      { id: 3, login: "first-name" },
+      { id: 4, login: null },
+      { id: 5, login: "u5" },
+      { id: 6, login: "u6-dev" },
+      { id: 7, login: "U1" },
+      { id: 8, login: "U8" },
+      { id: 9, login: "U9-dev" },
+    ]);
+    expect([...keys.values()]).toEqual(["First-Name", "u2", "u3", "u4", "u5", "u6-dev", "u7", "u8", "U9-dev"]);
   });
 
-  it("maps the six entry pages to themselves, with no back link", () => {
+  it("keeps finder keys distinct when a login repeats or matches a numeric fallback", () => {
+    const keys = profileKeys([
+      { id: 1, login: "example" },
+      { id: 2, login: "example" },
+      { id: 3, login: "EXAMPLE" },
+      { id: 4, login: null },
+      { id: 5, login: "u4" },
+    ]);
+    expect([...keys.values()]).toEqual(["example", "u2", "u3", "u4", "u5"]);
+  });
+});
+
+describe("navigation table", () => {
+  it("has the eight entries, in the owner's order", () => {
+    expect(NAV.map((e) => e.label)).toEqual(["Findings", "Atlas", "Graph", "Board", "Leaderboard", "What is SHRINCS?", "Join", "About"]);
+    expect(NAV.map((e) => e.href)).toEqual(["/findings/", "/atlas/", "/atlas/graph/", "/board/", "/leaderboards/", "/shrincs/", "/join/", "/about/"]);
+    expect(new Set(NAV.map((e) => e.id)).size).toBe(8);
+  });
+
+  it("maps the eight entry pages to themselves, with no back link", () => {
     for (const e of NAV) {
       expect(entryFor(e.href)?.id, e.href).toBe(e.id);
       expect(isEntryPage(e.href), e.href).toBe(true);
@@ -57,8 +86,9 @@ describe("navigation table", () => {
     const cases: Record<string, string> = {
       "/findings/FND-000001/": "findings", "/findings/state/intake/": "findings", "/questions/": "findings", "/questions/QST-000001/": "findings",
       "/leads/": "findings", "/leads/LEAD-000001/": "findings", "/graveyard/": "findings",
+      "/atlas/core-protocol/": "atlas", "/atlas/core-consensus/": "atlas", "/atlas/core-node/": "atlas", "/atlas/auxiliary-apps/": "atlas", "/atlas/topic/fors-tree/": "atlas",
       "/board/kind/area-review/": "board", "/activity/": "board", "/activity/findings/": "board",
-      "/leaderboards/reviews/30d/": "leaderboard", "/people/": "leaderboard", "/people/alice-fixture/": "leaderboard",
+      "/leaderboards/reviews/30d/": "leaderboard", "/prizes/": "leaderboard", "/people/": "leaderboard", "/people/alice-fixture/": "leaderboard",
       "/baseline/": "shrincs", "/learn/": "shrincs",
       "/about/independence/": "about", "/about/governance/": "about", "/about/licenses/": "about", "/status/": "about", "/notices/": "about",
       "/notices/NOT-000001/": "about", "/audit/": "about", "/audit/op/claim/": "about", "/orchestrator/": "about", "/data/": "about",

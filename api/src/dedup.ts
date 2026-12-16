@@ -68,13 +68,12 @@ export class TitleIndex<T = undefined> {
     const maxASize = Math.floor(bSize / s + 1e-12);
     const prefixLen = Math.min(bSize, bSize - minShared + 1);
     // Collect posting lists sorted by ascending length so we only touch the `prefixLen` rarest tokens.
-    const lists: (number[] | undefined)[] = [];
-    for (const tok of toks) lists.push(this.postings.get(tok));
-    lists.sort((a, b) => (a?.length ?? 0) - (b?.length ?? 0));
+    const lists: number[][] = [];
+    for (const tok of toks) lists.push(this.postings.get(tok) ?? []);
+    lists.sort((a, b) => a.length - b.length);
     const seen = new Set<number>();
     for (let i = 0; i < prefixLen; i++) {
-      const list = lists[i];
-      if (!list) continue;
+      const list = lists[i]!;
       for (let j = 0; j < list.length; j++) seen.add(list[j]!);
     }
     if (seen.size === 0) return null;
@@ -93,6 +92,15 @@ export class TitleIndex<T = undefined> {
         for (const tok of aToks) if (toks.has(tok)) shared++;
       }
       if (shared >= minShared && shared / (aSize + bSize - shared) >= s) return entry;
+    }
+    return null;
+  }
+
+  /** Return the first match across a candidate's non-empty duplicate-comparison texts (excluding `excludeId`). */
+  matchAny(titles: readonly string[], excludeId?: string): IndexedTitle<T> | null {
+    for (const title of titles) {
+      const hit = this.match(title, excludeId);
+      if (hit) return hit;
     }
     return null;
   }

@@ -83,8 +83,12 @@ const ask = (env: TestEnv, token: string, body: Record<string, unknown>) => env.
 describe("the shipped policy", () => {
   it("turns the rule on; the shared test policy turns it off", () => {
     const shipped = loadPolicy(REAL_ROOT);
-    expect(replenishPolicy(shipped)).toMatchObject({ enabled: true, low_water: 200, target: 1000, questions_per_task: 100, max_open_sourcing_tasks: 20, per_person_concurrent: 1 });
-    expect(shipped.points).toMatchObject({ version: "points-6", question_batch_full: 100 });
+    expect(replenishPolicy(shipped)).toMatchObject({
+      enabled: true, low_water: 500, target: 2000, questions_per_task: 25, max_open_sourcing_tasks: 20,
+      per_person_concurrent: 1, per_person_tasks_per_day: 10, area_kinds: ["SPC", "COD", "IMP", "CON"],
+      min_area_lines: 5, recycle_productive_areas: true,
+    });
+    expect(shipped.points).toMatchObject({ version: "points-10", question_batch_full: 125 });
     expect(replenishPolicy(POLICY).enabled).toBe(false);
   });
 });
@@ -303,11 +307,11 @@ describe("working a sourcing lease", () => {
     expect(get<{ n: number }>(env.ctx.db, "SELECT COUNT(*) AS n FROM implementer_entries WHERE kind = 'question'")!.n).toBe(1);
 
     const two = await j(await ask(env, t, { ...Q(1), targets: [area], lease }));
-    expect(two.sourcing).toMatchObject({ accepted_under_lease: 2, accepted_under_task: 2, remaining: 0, lease_state: "fulfilled", paid_centipoints: 100 });
+    expect(two.sourcing).toMatchObject({ accepted_under_lease: 2, accepted_under_task: 2, remaining: 0, lease_state: "fulfilled", paid_centipoints: 125 });
     expect(get<{ state: string }>(env.ctx.db, "SELECT state FROM leases WHERE id = ?", lease)!.state).toBe("fulfilled");
     expect(taskRow(env.ctx, task.id)!.base_state).toBe("done");
     expect(liveState(env.ctx, taskRow(env.ctx, task.id)!)).toBe("done");
-    expect(ledger(env)).toEqual([{ person: A, centipoints: 100, event: "question-batch", subject: lease }]);
+    expect(ledger(env)).toEqual([{ person: A, centipoints: 125, event: "question-batch", subject: lease }]);
     // Not an accepted output: it does not move the tier.
     expect(get<{ tier: string }>(env.ctx.db, "SELECT tier FROM people WHERE id = ?", A)!.tier).toBe("T1");
 
@@ -397,8 +401,8 @@ describe("working a sourcing lease", () => {
     const lease = (await next(env, t)).lease.id as string;
     expect((await ask(env, t, { ...Q(0), targets: ["SPC-a"], lease })).status).toBe(200);
     const done = await j(await env.req("POST", `/api/v1/leases/${lease}/sourcing-done`, { token: t, body: {} }));
-    expect(done).toMatchObject({ lease, task: task.id, lease_state: "fulfilled", accepted_under_lease: 1, paid_centipoints: 25 }); // 100 / 4 a question
-    expect(ledger(env)).toEqual([{ person: A, centipoints: 25, event: "question-batch", subject: lease }]);
+    expect(done).toMatchObject({ lease, task: task.id, lease_state: "fulfilled", accepted_under_lease: 1, paid_centipoints: 31 }); // floor(125 / 4) a question
+    expect(ledger(env)).toEqual([{ person: A, centipoints: 31, event: "question-batch", subject: lease }]);
     expect(taskRow(env.ctx, task.id)!.base_state).toBe("done");
     expect(allAudit(env.ctx.db).find((e) => e.op === "task.state" && e.object === task.id)).toMatchObject({ reason: "sourcing-exhausted" });
     // Someone else's lease cannot be ended, and a second call finds the lease over.
@@ -411,6 +415,22 @@ describe("working a sourcing lease", () => {
     env.ctx.db.prepare(`UPDATE tasks SET base_state = 'retired' WHERE base_state = 'open' AND subject LIKE '%${SOURCING_SUFFIX}'`).run();
     expect(run(env).opened).toHaveLength(1); // SPC-b again (its task was not ended as exhausted); SPC-a never
     expect(sourcing(env, "base_state = 'open'").map(areaOf)).toEqual(["SPC-b"]);
+  });
+
+  it("recycle_productive_areas keeps parts that yielded >=1 question eligible for later rounds", async () => {
+    const env = makeEnv({ policy: policyOn({ questions_per_task: 4, max_open_sourcing_tasks: 1, area_pool: 1, recycle_productive_areas: true }) });
+    setup(env, ["a"]);
+    run(env);
+    const t = await contributor(env, A);
+    const lease = (await next(env, t)).lease.id as string;
+    expect((await ask(env, t, { ...Q(0), targets: ["SPC-a"], lease })).status).toBe(200);
+    expect((await env.req("POST", `/api/v1/leases/${lease}/sourcing-done`, { token: t, body: {} })).status).toBe(200);
+    env.clock.advance(5 * MIN);
+    // Close the single created question so the pool drops back below low_water (3) and needs another round on SPC-a.
+    env.ctx.db.prepare("UPDATE tasks SET base_state = 'done' WHERE subject LIKE 'ASK-%'").run();
+    const reopened = run(env);
+    expect(reopened.opened).toHaveLength(1);
+    expect(sourcing(env, "base_state = 'open'").map((r) => [areaOf(r), r.subject_round])).toEqual([["SPC-a", 2]]);
   });
 
   it("a task that two people release with nothing to ask is closed and its part is not chosen again", async () => {
@@ -448,15 +468,15 @@ describe("working a sourcing lease", () => {
     env.clock.advance(61 * MIN); // no heartbeat: the lease expires at the next sweep, which also pays it
     env.sweep();
     expect(get<{ state: string }>(env.ctx.db, "SELECT state FROM leases WHERE id = ?", l1)!.state).toBe("expired");
-    expect(ledger(env)).toEqual([{ person: A, centipoints: 75, event: "question-batch", subject: l1 }]);
+    expect(ledger(env)).toEqual([{ person: A, centipoints: 93, event: "question-batch", subject: l1 }]);
     expect(liveState(env.ctx, taskRow(env.ctx, task.id)!)).toBe("open");
     const b = await contributor(env, B);
     const p = await next(env, b);
     expect(p.task.id).toBe(task.id);
     const last = await j(await ask(env, b, { ...Q(3), targets: [area], lease: p.lease.id }));
-    expect(last.sourcing).toMatchObject({ accepted_under_lease: 1, accepted_under_task: 4, remaining: 0, lease_state: "fulfilled", paid_centipoints: 25 });
-    // Together the two holders earned the amount of one full batch, no more.
-    expect(ledger(env).map((e) => [e.person, e.centipoints])).toEqual([[A, 75], [B, 25]]);
+    expect(last.sourcing).toMatchObject({ accepted_under_lease: 1, accepted_under_task: 4, remaining: 0, lease_state: "fulfilled", paid_centipoints: 31 });
+    // Together the two holders earned at most the amount of one full batch (93 + 31 <= 125).
+    expect(ledger(env).map((e) => [e.person, e.centipoints])).toEqual([[A, 93], [B, 31]]);
     env.clock.advance(5 * MIN);
     env.sweep();
     expect(ledger(env)).toHaveLength(2);

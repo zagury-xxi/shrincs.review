@@ -7,13 +7,23 @@ import { clearDesignation } from "../src/autoreview.ts";
 import { makeCtx, type Ctx } from "../src/context.ts";
 import { all, run } from "../src/db.ts";
 import { postLedger } from "../src/ops.ts";
-import { projectInputs } from "../src/people.ts";
+import { projectInputs, refreshTier } from "../src/people.ts";
 import { settleLedger } from "../src/settle.ts";
 import { importRepo } from "../src/tasks.ts";
 import { AGENT, POLICY, REAL_ROOT, makeEnv, type TestEnv } from "./helpers.ts";
 
 const CONTENT = resolve(REAL_ROOT, "tests", "fixtures", "content");
-const withCap = (cap: number) => ({ ...POLICY, points: { ...POLICY.points, graph_daily_cap: cap } }) as typeof POLICY;
+const withCap = (cap: number) => ({
+  ...POLICY,
+  points: {
+    ...POLICY.points,
+    graph_node: 50,
+    graph_link: 20,
+    graph_daily_cap: cap,
+    mission_multipliers: undefined,
+    breadth_bonus: undefined,
+  },
+}) as typeof POLICY;
 const A = 7001;
 
 type Row = { seq: number; person: number; centipoints: number; event: string; subject: string; reverses: number | null };
@@ -98,5 +108,57 @@ describe("reconcile adjustments are not reversals (ADR 4004 amendment, 2026-12-1
     expect(reversalFlag(env)).toBe(true);
     postLedger(env.ctx, { person: A, centipoints: 110, event: "graph-accepted", subject: "CON-m" }, "system:settle", "t");
     expect(reversalFlag(env)).toBe(false);
+  });
+
+  it("a reconcile-adjust (including to 0 under a daily cap) does not resurrect an earlier restored reversal (issue #36323)", () => {
+    const env = makeEnv({ root: CONTENT, policy: withCap(1000) });
+    // Paid -> stale-boot reversal -> re-paid -> repriced via reconcile-adjust -> capped to 0 via reconcile-adjust.
+    const paid1 = postLedger(env.ctx, { person: A, centipoints: 100, event: "null-result-accepted", subject: "GRV-006392" }, "system:settle", "content-sync");
+    postLedger(env.ctx, { person: A, centipoints: -100, event: "reversal", subject: "GRV-006392" }, "system:settle", "startup", paid1);
+    expect(reversalFlag(env)).toBe(true);
+    const paid2 = postLedger(env.ctx, { person: A, centipoints: 100, event: "null-result-accepted", subject: "GRV-006392" }, "system:settle", "content-sync");
+    expect(reversalFlag(env)).toBe(false);
+    // Mid-reprice: reconcile-adjust posted before the replacement credit must not transiently flap reversal_last_30d.
+    postLedger(env.ctx, { person: A, centipoints: -100, event: "reconcile-adjust", subject: "GRV-006392" }, "system:settle", "content-sync", paid2);
+    expect(reversalFlag(env)).toBe(false);
+    const paid3 = postLedger(env.ctx, { person: A, centipoints: 40, event: "null-result-accepted", subject: "GRV-006392" }, "system:settle", "content-sync");
+    expect(reversalFlag(env)).toBe(false);
+    // Capped to 0 cp via reconcile-adjust with no replacement positive row: outcome still stands, no zombie reversal.
+    postLedger(env.ctx, { person: A, centipoints: -40, event: "reconcile-adjust", subject: "GRV-006392" }, "system:settle", "startup", paid3);
+    expect(reversalFlag(env)).toBe(false);
+  });
+
+  it("a real reversal after a restored and adjusted credit still sets reversal_last_30d", () => {
+    const env = makeEnv({ root: CONTENT, policy: withCap(1000) });
+    const paid1 = postLedger(env.ctx, { person: A, centipoints: 100, event: "graph-accepted", subject: "CON-z" }, "system:settle", "t");
+    postLedger(env.ctx, { person: A, centipoints: -100, event: "reversal", subject: "CON-z" }, "system:settle", "t", paid1);
+    const paid2 = postLedger(env.ctx, { person: A, centipoints: 100, event: "graph-accepted", subject: "CON-z" }, "system:settle", "t");
+    postLedger(env.ctx, { person: A, centipoints: -100, event: "reconcile-adjust", subject: "CON-z" }, "system:settle", "t", paid2);
+    const paid3 = postLedger(env.ctx, { person: A, centipoints: 40, event: "graph-accepted", subject: "CON-z" }, "system:settle", "t");
+    expect(reversalFlag(env)).toBe(false);
+    // Later genuine reversal of the adjusted credit must still count.
+    postLedger(env.ctx, { person: A, centipoints: -40, event: "reversal", subject: "CON-z" }, "system:settle", "t", paid3);
+    expect(reversalFlag(env)).toBe(true);
+  });
+
+  it("a positive reversal refunding an overturned penalty does not set reversal_last_30d or demote T2 -> T1 (#37226)", async () => {
+    const env = makeEnv({ root: CONTENT, policy: withCap(1000) });
+    await env.signIn(A, "alice", { ageDays: 400 });
+    // Earn T2 via two accepted outputs so reversing one still leaves accepted_outputs >= 1.
+    postLedger(env.ctx, { person: A, centipoints: 150, event: "graph-accepted", subject: "CON-keep" }, "system:settle", "t");
+    const credit = postLedger(env.ctx, { person: A, centipoints: 150, event: "graph-accepted", subject: "CON-ok" }, "system:settle", "t");
+    expect(refreshTier(env.ctx, A).tier).toBe("T2");
+    expect(reversalFlag(env)).toBe(false);
+
+    // Penalty posted (e.g. review-mismatched -75) and later overturned via a positive reversal (+75).
+    const penalty = postLedger(env.ctx, { person: A, centipoints: -75, event: "review-mismatched", subject: "REV-1" }, "system:settle", "t");
+    postLedger(env.ctx, { person: A, centipoints: 75, event: "reversal", subject: "REV-1" }, "system:settle", "t", penalty);
+    expect(reversalFlag(env)).toBe(false);
+    expect(refreshTier(env.ctx, A).tier).toBe("T2");
+
+    // Reversing a positive accepted credit still sets reversal_last_30d and demotes T2 -> T1 even with CON-keep intact.
+    postLedger(env.ctx, { person: A, centipoints: -150, event: "reversal", subject: "CON-ok" }, "system:settle", "t", credit);
+    expect(reversalFlag(env)).toBe(true);
+    expect(refreshTier(env.ctx, A).tier).toBe("T1");
   });
 });

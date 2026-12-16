@@ -1,12 +1,18 @@
+import { spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { loadPolicy, loadRepo, type Policy, type RepoContent } from "@shrincs/checker";
+import { signInternal } from "@shrincs/checker/internal-hmac";
+import type { Console } from "effect";
 import { afterAll, onTestFinished, TestRunner } from "vitest";
 import { createApp, type App } from "../src/app.ts";
 import type { AutoReviewRuntime } from "../src/autoreview.ts";
 import { defaultConfig, type ApiConfig } from "../src/context.ts";
 import { openDb } from "../src/db.ts";
+import { setSqliteDiagnostics, type SqliteDiagnostics } from "../src/sqlite-diagnostics.ts";
 import type { DeviceFlowPoll, DeviceFlowStart, GitHubClient, Viewer } from "../src/github.ts";
+import type { PullReader } from "../src/pr-reconcile.ts";
 import { hmacHex } from "../src/util.ts";
 
 export const FIXTURE = resolve(import.meta.dirname, "fixtures", "repo");
@@ -16,6 +22,21 @@ export const POLICY = loadPolicy(REAL_ROOT); // shared policy contract (policy/*
 // questions, far below the low-water mark, so with the shipped switch every next-task call would be handed a sourcing
 // task. api/test/replenish.test.ts turns it on and checks the shipped values against the policy file itself.
 (POLICY.dispatch as { replenish?: { enabled?: boolean } }).replenish = { ...(POLICY.dispatch as { replenish?: object }).replenish, enabled: false };
+if (POLICY.strata?.synthesis) POLICY.strata.synthesis.auto_dispatch_digests = false;
+// Follow-up auto-task synthesis (ADR 0033, `rates.follow_ups.auto_task`) is on in policy/rates.yaml (rates-13), while
+// the shared fixture policy keeps it off so tests against tests/fixtures/content see the baseline task list;
+// api/test/follow-ups.test.ts checks the shipped value directly against REAL_ROOT.
+((POLICY.rates as { follow_ups?: { auto_task?: boolean } }).follow_ups as { auto_task?: boolean }).auto_task = false;
+// The shipped entry bar is open (tiers-6: account_age_days 0, plus a `new_account` lease allowance). The shared test
+// policy keeps a 90-day bar and no allowance, so the T0 observer path and the exception flow stay exercised.
+// api/test/new-account.test.ts checks the shipped values and the allowance against the policy file itself.
+(POLICY.tiers as unknown as { entry_bar: { account_age_days: number } }).entry_bar.account_age_days = 90;
+delete (POLICY.tiers as { new_account?: unknown }).new_account;
+// Keep the 2-hour question anti-snipe delay and 24-hour same-task re-pick cooldown off in the shared test fixture so
+// fast unit tests can claim/release/re-claim in milliseconds; api/test/issue-selection.test.ts checks the shipped
+// policy values directly against REAL_ROOT and exercises both rules end-to-end.
+(POLICY.dispatch as Record<string, unknown>).question_pick_delay_minutes = 0;
+POLICY.leases.pick_cooldown_hours_same_task = 0;
 
 /**
  * The pre-launch values (tiers-1, leases-1, quorum-1) that the older lease tests were written against. ADR 0032
@@ -104,6 +125,20 @@ export interface TestEnv extends App {
   browserSignIn(id: number, login: string): Promise<{ cookie: string; csrf: string; token: string }>;
 }
 
+/**
+ * A Console that records error and warn calls (one array of arguments per call) instead of printing them. Pass it to
+ * makeEnv({ console }), or provide it as Console.Console (e.g. toWebHandler's middleware), in place of spying on console.
+ */
+export function captureConsole() {
+  const error: unknown[][] = [];
+  const warn: unknown[][] = [];
+  const console: Console.Console = Object.assign(Object.create(globalThis.console) as Console.Console, {
+    error: (...args: unknown[]) => { error.push(args); },
+    warn: (...args: unknown[]) => { warn.push(args); },
+  });
+  return { console, error, warn };
+}
+
 export const AGENT = { tool: "test-agent", model: "acme/model-1", autonomy: "supervised", operator_reviewed: true, protocol_version: "0.1.0" };
 
 function registerFixtureCleanup(cleanup: () => Promise<void>): void {
@@ -118,24 +153,86 @@ function registerFixtureCleanup(cleanup: () => Promise<void>): void {
 
 /** Vitest releases the fixture automatically. Standalone callers await env.app.dispose() before closing env.ctx.db. */
 let cachedRealRepo: RepoContent | undefined;
-function getRealRepo(): RepoContent {
-  return (cachedRealRepo ??= loadRepo(REAL_ROOT));
+
+function ensureRealRepoCache(): { jsonPath: string; sqlitePath: string } | null {
+  const cacheDir = process.env.SHRINCS_VITEST_CACHE_DIR;
+  if (!cacheDir || !existsSync(cacheDir)) return null;
+  const jsonPath = join(cacheDir, "real-repo.json");
+  const sqlitePath = join(cacheDir, "real-repo.sqlite");
+  if (existsSync(jsonPath) && existsSync(sqlitePath)) return { jsonPath, sqlitePath };
+
+  const lockDir = join(cacheDir, "build.lock");
+  let acquired = false;
+  try {
+    mkdirSync(lockDir);
+    acquired = true;
+  } catch {
+    acquired = false;
+  }
+
+  if (acquired) {
+    try {
+      if (!existsSync(jsonPath) || !existsSync(sqlitePath)) {
+        const res = spawnSync("bun", [resolve(REAL_ROOT, "scripts/test/build-real-repo-cache.ts"), cacheDir], {
+          cwd: REAL_ROOT,
+          stdio: "inherit",
+        });
+        if (res.status !== 0) return null;
+      }
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+  } else {
+    const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+    const deadline = Date.now() + 120_000;
+    while (existsSync(lockDir) && Date.now() < deadline) {
+      Atomics.wait(waitBuf, 0, 0, 100);
+    }
+  }
+
+  return existsSync(jsonPath) && existsSync(sqlitePath) ? { jsonPath, sqlitePath } : null;
 }
 
-export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy; autoReview?: AutoReviewRuntime } = {}): TestEnv {
+function getRealRepo(): RepoContent {
+  if (cachedRealRepo) return cachedRealRepo;
+  const cache = ensureRealRepoCache();
+  if (cache) {
+    cachedRealRepo = JSON.parse(readFileSync(cache.jsonPath, "utf8")) as RepoContent;
+    return cachedRealRepo;
+  }
+  return (cachedRealRepo = loadRepo(REAL_ROOT));
+}
+
+export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy; autoReview?: AutoReviewRuntime; pullReader?: PullReader; sqliteDiagnostics?: SqliteDiagnostics.Interface; console?: Console.Console } = {}): TestEnv {
   const clock = new FakeClock();
   const gh = new FakeGitHub();
   const hmacKey = randomBytes(32).toString("hex");
-  const db = openDb(opts.dbPath ?? ":memory:");
+  const repoRoot = opts.root ?? FIXTURE;
+  let clonedSqlitePath: string | undefined;
+  let skipStartupImport = false;
+  if (repoRoot === REAL_ROOT && !opts.dbPath && !opts.policy && !opts.autoReview) {
+    const cache = ensureRealRepoCache();
+    if (cache && process.env.SHRINCS_VITEST_CACHE_DIR) {
+      clonedSqlitePath = join(process.env.SHRINCS_VITEST_CACHE_DIR, `clone-${process.pid}-${randomUUID()}.sqlite`);
+      copyFileSync(cache.sqlitePath, clonedSqlitePath);
+      skipStartupImport = true;
+    }
+  }
+  const db = openDb(clonedSqlitePath ?? opts.dbPath ?? ":memory:");
+  if (opts.sqliteDiagnostics) setSqliteDiagnostics(db, opts.sqliteDiagnostics);
   let app: App | undefined;
   registerFixtureCleanup(async () => {
     try {
       await app?.app.dispose();
     } finally {
       if (db.isOpen) db.close();
+      if (clonedSqlitePath) {
+        rmSync(clonedSqlitePath, { force: true });
+        rmSync(`${clonedSqlitePath}-wal`, { force: true });
+        rmSync(`${clonedSqlitePath}-shm`, { force: true });
+      }
     }
   });
-  const repoRoot = opts.root ?? FIXTURE;
   app = createApp({
     db,
     clock,
@@ -145,9 +242,11 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
     config: defaultConfig({ adminHttpControls: true, ...opts.config }),
     secrets: { internalHmacKey: hmacKey, addressHashKey: randomBytes(16).toString("hex"), botRequestKey: randomBytes(16).toString("hex") },
     random: opts.random ?? (() => 0),
-    policy: opts.policy ?? POLICY,
-    ...(repoRoot === REAL_ROOT ? { repo: getRealRepo() } : {}),
+    policy: opts.policy ?? structuredClone(POLICY),
+    ...(repoRoot === REAL_ROOT ? { repo: getRealRepo(), skipStartupImport } : {}),
     ...(opts.autoReview ? { autoReview: opts.autoReview } : {}),
+    ...(opts.pullReader ? { pullReader: opts.pullReader } : {}),
+    ...(opts.console ? { console: opts.console } : {}),
   });
   const env: TestEnv = {
     ...app,
@@ -173,14 +272,15 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
       return r.access_token;
     },
     async internal(path, body, o = {}) {
+      const method = o.method ?? "POST";
       const raw = body === undefined ? "" : JSON.stringify(body);
       const ts = String(o.ts ?? Math.floor(clock.now().getTime() / 1000));
       const delivery = o.delivery ?? randomUUID();
-      const sig = `sha256=${hmacHex(o.key ?? hmacKey, `${ts}.${delivery}.${raw}`)}`;
+      const hdrs = signInternal(o.key ?? hmacKey, ts, delivery, raw, { method, pathWithQuery: path });
       return app.app.request(path, {
-        method: o.method ?? "POST",
-        headers: { "x-shrincs-timestamp": ts, "x-shrincs-delivery": delivery, "x-shrincs-signature-256": sig, "content-type": "application/json" },
-        body: (o.method ?? "POST") === "GET" ? undefined : raw,
+        method,
+        headers: { ...hdrs, "content-type": "application/json" },
+        body: method === "GET" ? undefined : raw,
       });
     },
     async browserSignIn(id, login) {

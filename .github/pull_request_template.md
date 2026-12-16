@@ -21,11 +21,15 @@ tool: none
 model: none
 autonomy: manual
 operator_reviewed: yes
-protocol_version: 0.3.4
+protocol_version: 0.3.9
 subagents: none
+guardrail_encountered: no
+guardrail_note: none
 ```
 
 <!-- subagents (optional, protocol 6.5): "none", or "<model> (<role>), ..." for each distinct model that did part of the work. -->
+<!-- - guardrail_encountered: yes | no (required from protocol 0.3.5 / 2026-12-15; true | false in record front matter) -->
+<!-- - guardrail_note: none | <what triggered it and what could not be tested> (required when guardrail_encountered is yes) -->
 
 ## Hard rule (required)
 
@@ -49,6 +53,6 @@ none
 
 <!-- Questions you noticed that are out of scope or need more work (protocol 6.12–6.16, ADR 0016). Put them in the
 deliverable's front matter as a `follow_ups:` list (title, question, why, targets, optional severity_guess and
-suggested_kind), at most 5 per PR. Check open leads and /questions/ first; near-duplicates fail validation.
+suggested_kind), at most 3 per PR. Check open leads and /questions/ first; near-duplicates fail validation.
 They become proposed leads on merge, earn no points, and are credited as attribution only. Here, give the count or "none". -->
 none

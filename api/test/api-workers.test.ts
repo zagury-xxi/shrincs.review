@@ -79,7 +79,7 @@ it.effect("results dispatch before the first sweep and share one rerun even afte
     yield* TestClock.adjust("1 milli");
     expect(dispatch).toHaveBeenCalledTimes(2);
     expect(sweep).not.toHaveBeenCalled();
-    expect(yield* TestConsole.logLines).toEqual(['ALERT auto-review-failed {"stage":"dispatch","error":"Error: invoke"}']);
+    expect(yield* TestConsole.logLines).toEqual(['ALERT auto-review-failed {"stage":"dispatch","error":"failure"}']);
   }));
 
 it.effect("resettles two seconds from the first result using the latest ID and recovers after a failure", () =>
@@ -96,7 +96,7 @@ it.effect("resettles two seconds from the first result using the latest ID and r
     expect(resettle).not.toHaveBeenCalled();
     yield* TestClock.adjust("1 milli");
     expect(resettle).toHaveBeenCalledExactlyOnceWith("latest");
-    expect(yield* TestConsole.logLines).toEqual(['ALERT auto-review-failed {"stage":"resettle","error":"Error: ledger"}']);
+    expect(yield* TestConsole.logLines).toEqual(['ALERT auto-review-failed {"stage":"resettle","error":"failure"}']);
     schedule("next");
     yield* TestClock.adjust("2 seconds");
     expect(resettle.mock.calls).toEqual([["latest"], ["next"]]);
@@ -143,10 +143,10 @@ it.effect("reports failed jobs and runs subsequent passes, decoupling dispatch k
     expect(exportData).toHaveBeenCalledTimes(2);
     expect(trigger).toHaveBeenCalledTimes(13);
     expect(yield* TestConsole.logLines).toEqual([
-      'ALERT api-worker-failed {"stage":"sweep","error":"Error: lease"}',
-      'ALERT auto-review-failed {"stage":"dispatch","error":"Error: invoke"}',
-      'ALERT content-sync-failed {"stage":"content-sync","error":"Error: poll"}',
-      'ALERT api-worker-failed {"stage":"export","error":"Error: snapshot"}',
+      'ALERT api-worker-failed {"stage":"sweep","error":"failure"}',
+      'ALERT auto-review-failed {"stage":"dispatch","error":"failure"}',
+      'ALERT content-sync-failed {"stage":"content-sync","operation":"trigger","error":"failure"}',
+      'ALERT api-worker-failed {"stage":"export","error":"failure"}',
     ]);
   }));
 
@@ -158,7 +158,7 @@ it.effect("persistent sweep failure does not starve auto-review dispatch kicks",
     yield* TestClock.adjust("5 minutes");
     expect(sweep).toHaveBeenCalledTimes(10);
     expect(dispatch).toHaveBeenCalledTimes(10);
-    expect((yield* TestConsole.logLines).filter((l) => String(l).startsWith("ALERT api-worker-failed"))).toHaveLength(10);
+    expect(yield* TestConsole.logLines).toEqual(Array(10).fill('ALERT api-worker-failed {"stage":"sweep","error":"failure"}'));
   }));
 
 it.effect("waits for a running dispatch after HTTP drains and starts no new sweep during shutdown", () =>
@@ -481,4 +481,31 @@ it.effect("aborts pre-write I/O at the HTTP deadline and joins the actual handle
     yield* Fiber.join(server);
     expect(stop).toHaveBeenCalledExactlyOnceWith();
     expect(yield* TestConsole.logLines).toEqual(["ALERT api-shutdown-failed: http drain timed out"]);
+  }));
+
+it.effect("checks pull request state one pass at a time, an interval after the last pass ended, and aborts it on close", () =>
+  Effect.gen(function* () {
+    let finish!: () => void;
+    let signal: AbortSignal | undefined;
+    const reconcilePrs = vi.fn((shutdown: AbortSignal) => {
+      signal = shutdown;
+      return new Promise<void>((resolve) => { finish = resolve; });
+    });
+    yield* Effect.scoped(Effect.gen(function* () {
+      yield* startApiWorkers({ fetch, listen, sweep: vi.fn(), reconcilePrs, reconcileIntervalSeconds: 300 });
+      yield* TestClock.adjust("299 seconds");
+      expect(reconcilePrs).not.toHaveBeenCalled();
+      yield* TestClock.adjust("1 second");
+      expect(reconcilePrs).toHaveBeenCalledOnce();
+      // The first pass is still running: no second one starts beside it.
+      yield* TestClock.adjust("20 minutes");
+      expect(reconcilePrs).toHaveBeenCalledOnce();
+      finish();
+      yield* TestClock.adjust("299 seconds");
+      expect(reconcilePrs).toHaveBeenCalledOnce();
+      yield* TestClock.adjust("2 seconds");
+      expect(reconcilePrs).toHaveBeenCalledTimes(2);
+      expect(signal?.aborted).toBe(false);
+    }));
+    expect(signal?.aborted).toBe(true);
   }));

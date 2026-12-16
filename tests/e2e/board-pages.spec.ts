@@ -1,8 +1,40 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parse } from "yaml";
 import { expect, test, type Page } from "@playwright/test";
+
+const SITE_ROOT = resolve("site");
+const ASTRO_BIN = join(SITE_ROOT, "node_modules", ".bin", "astro");
+const SITE_COPY_ENTRIES = ["astro.config.mjs", "package.json", "tsconfig.json", "brand", "public", "reading-notes", "src"];
+
+/**
+ * Run a one-off fixture Astro build inside an isolated temporary site directory so concurrent Playwright workers
+ * (fullyParallel: true across 16+ vCPUs) never race on site/.astro, .astro-cache, or .vite-cache.
+ */
+function buildIsolatedFixtureSite(workDir: string, outDir: string, extraEnv: NodeJS.ProcessEnv): void {
+  rmSync(workDir, { recursive: true, force: true });
+  mkdirSync(workDir, { recursive: true });
+  try {
+    for (const entry of SITE_COPY_ENTRIES) {
+      const src = join(SITE_ROOT, entry);
+      if (existsSync(src)) cpSync(src, join(workDir, entry), { recursive: true });
+    }
+    symlinkSync(join(SITE_ROOT, "node_modules"), join(workDir, "node_modules"), "dir");
+    execFileSync("node", [ASTRO_BIN, "build", "--outDir", outDir], {
+      cwd: workDir,
+      env: {
+        ...process.env,
+        CONTENT_ROOT: resolve("tests/fixtures/content"),
+        API_SNAPSHOT: resolve("tests/fixtures/api-snapshot.json"),
+        ...extraEnv,
+      },
+      stdio: "pipe",
+    });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
 
 // The Board and Leaderboard sections (owner amendment 6; UX audit; KICKOFF19 sections 1, 2, 4 and 5):
 // /board/ with its facet pages, /activity/, /leaderboards/ with its per-board pages, /people/ and a person's page.
@@ -13,8 +45,8 @@ const TASK_STATES = ["proposed", "open", "full", "awaiting-outcome", "done", "st
 const FILLED = ["open", "full", "paused", "retired"];
 const EMPTY = ["proposed", "awaiting-outcome", "done", "stale-baseline"];
 /** One route per page family in these two sections. */
-const FAMILIES = ["/board/", "/board/state/open/", "/board/kind/area-review/", "/activity/", "/activity/findings/", "/leaderboards/", "/leaderboards/reviews/30d/",
-  "/leaderboards/reviewers/all/", "/people/", "/people/dave-fixture/", "/people/alice-fixture/"];
+const FAMILIES = ["/board/", "/board/state/open/", "/board/kind/area-review/", "/activity/", "/activity/findings/", "/leaderboards/", "/prizes/", "/leaderboards/rising/7d/",
+  "/leaderboards/velocity/all/", "/leaderboards/reviews/30d/", "/leaderboards/reviewers/all/", "/people/", "/people/dave-fixture/", "/people/alice-fixture/"];
 
 const headers = (page: Page, table: string) => page.locator(`${table} thead th`).allTextContents();
 
@@ -120,11 +152,7 @@ test.describe("column cap", () => {
     if (testInfo.project.name !== "chromium" || browserName !== "chromium") return;
     test.setTimeout(240_000);
     const out = testInfo.outputPath("dist-cap");
-    execFileSync("npx", ["astro", "build", "--outDir", out], {
-      cwd: resolve("site"),
-      env: { ...process.env, CONTENT_ROOT: resolve("tests/fixtures/content"), API_SNAPSHOT: resolve("tests/fixtures/api-snapshot.json"), BOARD_COLUMN_CAP: "1" },
-      stdio: "pipe",
-    });
+    buildIsolatedFixtureSite(testInfo.outputPath("site-cap"), out, { BOARD_COLUMN_CAP: "1" });
     html = readFileSync(join(out, "board", "index.html"), "utf8");
   });
 
@@ -194,12 +222,13 @@ test.describe("board facet pages", () => {
 });
 
 test.describe("activity", () => {
-  test("/activity/ lists every event in one table; the type filter is a line of plain links with one chosen", async ({ page }) => {
+  test("the fixture activity fits on one page with a single chosen filter", async ({ page }) => {
     await page.goto("/activity/");
     await expect(page.locator("[data-back-link]")).toHaveText("← Board");
     expect(await headers(page, "table[data-activity-table]")).toEqual(["Time", "Actor", "Action", "Object", "Detail"]);
     const count = Number((await page.locator("[data-activity-count]").innerText()).match(/^(\d+) events?$/)?.[1]);
     await expect(page.locator("tbody tr[data-activity]")).toHaveCount(count);
+    await expect(page.locator("#activity-pages")).toHaveCount(0);
     const filter = page.locator("[data-activity-filter]");
     await expect(filter.locator("a[aria-current]")).toHaveCount(1);
     await expect(filter.locator("a[aria-current='true']")).toHaveText("Everything");
@@ -209,6 +238,37 @@ test.describe("activity", () => {
     await expect(page.locator("[data-activity-filter] a[aria-current='true']")).toHaveText("Findings");
     for (const id of await page.locator("tbody tr[data-activity]").evaluateAll((els) => els.map((e) => e.getAttribute("data-activity") ?? ""))) expect(id).toMatch(/^FND-/);
     await expect(page.locator("main [aria-current='page']")).toHaveCount(0);
+  });
+
+  test("older activity pages preserve event order and the selected type", async ({ page }) => {
+    test.skip(test.info().project.name !== "chromium", "one fixture build with a long event list");
+    test.setTimeout(240_000);
+    const snapshot = JSON.parse(readFileSync(resolve("tests/fixtures/api-snapshot.json"), "utf8"));
+    const sample = snapshot.audit[0];
+    snapshot.audit = Array.from({ length: 1001 }, (_, i) => ({
+      ...sample, seq: i + 1, op: "lease.issue", object: `LSE-${800000 + i}`,
+      at: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+    }));
+    const input = test.info().outputPath("long-activity.json");
+    const out = test.info().outputPath("dist-activity");
+    writeFileSync(input, JSON.stringify(snapshot));
+    buildIsolatedFixtureSite(test.info().outputPath("site-activity"), out, { API_SNAPSHOT: input });
+
+    for (const base of ["/activity/", "/activity/leases/"]) {
+      const next = `${base}page/2/`;
+      await page.setContent(readFileSync(join(out, base, "index.html"), "utf8"));
+      await expect(page.locator("[data-activity]")).toHaveCount(1000);
+      await expect(page.locator("#activity-pages a[rel='next']")).toHaveAttribute("href", next);
+      await expect(page.locator("#activity-pages a[rel='prev']")).toHaveCount(0);
+      await page.setContent(readFileSync(join(out, next, "index.html"), "utf8"));
+      await expect(page.locator("[data-activity-count]")).toContainText("Page 2 of 2");
+      await expect(page.locator("#activity-pages a[rel='prev']")).toHaveAttribute("href", base);
+      await expect(page.locator("#activity-pages a[rel='next']")).toHaveCount(0);
+      await expect(page.locator("[data-activity-filter] a[aria-current='true']")).toHaveAttribute("href", base);
+    }
+    await expect(page.locator("[data-activity]")).toHaveCount(1);
+    await expect(page.locator("[data-activity]")).toHaveAttribute("data-activity", "LSE-800000");
+    await expect(page.locator("head link[rel='alternate'][href='/activity/leases.xml']")).toHaveCount(1);
   });
 
   test("an object type with no events says so in one line", async ({ page }) => {
@@ -228,13 +288,15 @@ test.describe("leaderboard", () => {
     // First section of the page.
     expect(await page.evaluate(() => document.querySelector("main section") === document.querySelector("section[data-ranking]"))).toBe(true);
     const table = "section[data-ranking] table[data-leaderboard='overall/all']";
-    expect((await headers(page, table)).slice(0, 4)).toEqual(["Rank", "Person", "Points", "Entries"]);
+    expect((await headers(page, table)).slice(0, 6)).toEqual(["Rank", "Person", "Points", "Entries", "Joined", "Velocity"]);
     expect(await headers(page, table)).toEqual(expect.arrayContaining(["Findings", "Reviews", "Proofs", "Cross-testing", "Knowledge", "Questions", "Declared agents"]));
     const rows = page.locator(`${table} tbody tr[data-lb-row]`);
     const n = await rows.count();
     expect(n).toBeGreaterThanOrEqual(3);
     expect(await rows.locator("td.lb-rank").allTextContents()).toEqual(Array.from({ length: n }, (_, i) => String(i + 1)));
     await expect(rows.locator("a[data-person]")).toHaveCount(n);
+    for (const txt of await rows.locator("[data-lb-joined]").allTextContents()) expect(txt.trim()).toMatch(/^\d{4}-\d{2}-\d{2} · (\d+h|\d+\.\dd|<1h)$/);
+    for (const txt of await rows.locator("[data-lb-velocity]").allTextContents()) expect(txt.trim()).toMatch(/^(−?\d+\.\d{2}\/d|warming up)$/);
     const points = (await rows.locator("[data-lb-points]").allTextContents()).map((t) => { expect(t).toMatch(/^−?\d+\.\d{2}$/); return Number(t.replace("−", "-")); });
     expect([...points].sort((a, b) => b - a)).toEqual(points);
     // The track columns split each person's points: they add up to the total.
@@ -245,21 +307,102 @@ test.describe("leaderboard", () => {
     await expect(ranking.locator(".table-scroll")).toHaveAttribute("tabindex", "0");
   });
 
+  test("/leaderboards/ opens with the cost-basis methodology visual and dynamic soft-fork calibration notice", async ({ page }) => {
+    await page.goto("/leaderboards/");
+    const visual = page.locator("[data-cost-basis]");
+    await expect(visual).toHaveCount(1);
+    await expect(visual.locator("h2")).toHaveText("Cost-basis methodology");
+    for (const stage of ["base", "mission", "accuracy"]) {
+      await expect(visual.locator(`[data-cb-stage='${stage}'] svg`)).toHaveCount(1);
+    }
+    await expect(visual).toContainText("1.50x");
+    await expect(visual).toContainText("1.35x");
+    await expect(visual).toContainText("1.10x");
+    await expect(visual).toContainText("0.75x");
+    await expect(visual).toContainText("0.35x");
+    await expect(visual).toContainText("up to 1.80x");
+    const note = visual.locator("[data-cost-basis-note]");
+    await expect(note).toContainText("change from time to time");
+    await expect(note).toContainText("reconcile-adjust");
+    await expect(note).toContainText("soft-fork upgrade to add SHRINCS as a signature type into Bitcoin");
+  });
+
+  test("/leaderboards/ shows 24h and 7d rising climbers with velocity, confirmed-finding rate and findings/reviews/nulls split", async ({ page }) => {
+    await page.goto("/leaderboards/");
+    const rising = page.locator("section[data-rising]");
+    await expect(rising.locator("h2")).toHaveText("Rising climbers");
+    await expect(rising.locator("[data-rising-window='24h']")).toHaveCount(1);
+    await expect(rising.locator("[data-rising-window='7d']")).toHaveCount(1);
+    const table7d = "section[data-rising] table[data-leaderboard='rising/7d']";
+    expect(await headers(page, table7d)).toEqual([
+      "Rank", "Climb", "Person", "Gain", "Joined · span", "Velocity", "Confirmed findings", "Findings / Reviews / Nulls",
+    ]);
+    const grace = page.locator(`${table7d} tr[data-lb-row='9000007']`);
+    await expect(grace.locator("[data-lb-climb]")).toHaveText("New");
+    await expect(grace.locator("[data-lb-points]")).toHaveText("+4.00");
+    await expect(grace.locator("[data-lb-joined]")).toHaveText("2026-12-08 · 2.0d");
+    await expect(grace.locator("[data-lb-velocity]")).toHaveText("2.00/d");
+    await expect(grace.locator("[data-lb-confirmed]")).toHaveText("2/2 (100%)");
+    await expect(grace.locator("[data-lb-split] svg.lb-split-bar")).toHaveCount(1);
+    await expect(grace.locator("[data-lb-split]")).toContainText("F 4.00 · R 0 · N 0");
+
+    for (const url of ["/leaderboards/rising/24h/", "/leaderboards/rising/7d/", "/leaderboards/velocity/all/"]) {
+      const res = await page.request.get(url);
+      expect(res.status(), url).toBe(200);
+    }
+    await page.goto("/leaderboards/velocity/all/");
+    await expect(page.locator("h1")).toHaveText("Points velocity, all time");
+    // Grace ripped 4.00 points in 2.0d (2.00/d), outranking Dave's 7.00 points over 35.0d (0.20/d).
+    const velRows = page.locator("table[data-leaderboard='velocity/all'] tbody tr[data-lb-row]");
+    await expect(velRows.first()).toHaveAttribute("data-lb-row", "9000007");
+    await expect(velRows.first().locator("[data-lb-velocity]")).toHaveText("2.00/d");
+  });
+
+  test("credit for asking a question and its reversal belong to Questions, even with a finding ID", async ({ page }) => {
+    // The fixture asker earned two 0.50 credits, one reversed this week, plus 3 points for reviews.
+    await page.goto("/leaderboards/");
+    const table = "table[data-leaderboard='overall/all']";
+    const columns = await headers(page, table);
+    const cells = page.locator(`${table} tr[data-lb-row='9000002'] td`);
+    await expect(cells.nth(columns.indexOf("Questions"))).toHaveText("0.50");
+    await expect(cells.nth(columns.indexOf("Findings"))).toHaveText("0");
+    await expect(cells.nth(columns.indexOf("Points"))).toHaveText("3.50");
+    await expect(page.locator("[data-scoring]")).toContainText("under Questions");
+
+    for (const [window, expected] of [["all", "0.50"], ["30d", "0.50"], ["7d", "−0.50"]] as const) {
+      await page.goto(`/leaderboards/questions/${window}/`);
+      await expect(page.locator("[data-lb-row='9000002'] [data-lb-points]")).toHaveText(expected);
+    }
+    await page.goto("/leaderboards/findings/all/");
+    await expect(page.locator("[data-lb-row='9000002']")).toHaveCount(0);
+  });
+
   test("/leaderboards/ keeps the rules, lists the other boards as sections and plain links, and has no tabs or switcher", async ({ page }) => {
     await page.goto("/leaderboards/");
     const rules = page.locator("[data-lb-rules]");
-    for (const rule of ["Credit goes to people, never to agents", "only after a verified outcome", "refuted findings cost points", "not money and carry no prize"]) await expect(rules).toContainText(rule);
+    for (const rule of ["Credit goes to people, never to agents", "only after a verified outcome", "refuted findings cost points", "Weekly 0.10 BTC (10M sats) prizes"]) await expect(rules).toContainText(rule);
+    await expect(page.locator("[data-lb-prizes] a[href='/prizes/']")).toHaveText("Weekly prizes →");
+    await expect(page.locator("section[data-ranking]")).toContainText("The project maintainers, at their sole discretion, reserve the right to withhold any and all prizes.");
     for (const w of ["30d", "7d"]) {
       const section = page.locator(`section[data-window='${w}']`);
       await expect(section.locator("h2")).toHaveText(w === "30d" ? "Last 30 days" : "Last 7 days");
       expect(await section.locator("tbody tr").count()).toBeLessThanOrEqual(5);
       await expect(section.locator(`a[href='/leaderboards/overall/${w}/']`)).toHaveCount(1);
     }
-    const tracks = page.locator("section[data-tracks]");
-    for (const board of ["findings", "reviews", "proofs", "crosstest", "knowledge", "questions", "reviewers"]) {
+    const missions = page.locator("section[data-mission-boards]");
+    for (const board of ["core-protocol", "core-consensus", "core-node", "core-libraries", "auxiliary-apps"]) {
       const res = await page.request.get(`/leaderboards/${board}/all/`);
       expect(res.status()).toBe(200);
-      await expect(tracks.locator(`tr[data-track='${board}'] a[href='/leaderboards/${board}/all/']`)).toHaveCount(1);
+      await expect(missions.locator(`tr[data-mission-board='${board}'] a[href='/leaderboards/${board}/all/']`)).toHaveCount(1);
+    }
+    const tracks = page.locator("section[data-tracks]");
+    for (const [board, win] of [
+      ["findings", "all"], ["reviews", "all"], ["proofs", "all"], ["crosstest", "all"],
+      ["knowledge", "all"], ["questions", "all"], ["velocity", "all"], ["rising", "7d"], ["reviewers", "all"],
+    ] as const) {
+      const res = await page.request.get(`/leaderboards/${board}/${win}/`);
+      expect(res.status()).toBe(200);
+      await expect(tracks.locator(`tr[data-track='${board}'] a[href='/leaderboards/${board}/${win}/']`)).toHaveCount(1);
     }
     await expect(page.locator("main nav, main select, main [role='tablist'], main [role='tab'], main [aria-current]")).toHaveCount(0);
     // Blunt: no medals, trophies, stars or other pictographs anywhere in the page.
@@ -267,7 +410,14 @@ test.describe("leaderboard", () => {
   });
 
   test("/leaderboards/ shows what scores, with the numbers of policy/points.yaml", async ({ page }) => {
-    const policy = parse(readFileSync(resolve("policy/points.yaml"), "utf8")) as Record<string, Record<string, number>> & { version: string };
+    const columns = ["finding_accepted", "finding_refuted", "review_matched_accept"] as const;
+    type Scores = Record<(typeof columns)[number], Record<string, number>> & {
+      version: string;
+      review_matched_duplicate: number;
+      review_matched_object: number;
+      follow_up_credit: number;
+    };
+    const policy = parse(readFileSync(resolve("policy/points.yaml"), "utf8")) as Scores;
     const points = (cp: number) => `${cp < 0 ? "−" : ""}${Math.floor(Math.abs(cp) / 100)}.${String(Math.abs(cp) % 100).padStart(2, "0")}`;
     await page.goto("/leaderboards/");
     const scoring = page.locator("section[data-scoring]");
@@ -276,9 +426,14 @@ test.describe("leaderboard", () => {
     expect(await scoring.locator("thead th").allTextContents()).toEqual(["Severity", "Finding accepted", "Finding refuted", "Matching review"]);
     const levels = ["informational", "low", "medium", "high", "critical"];
     expect(await scoring.locator("tbody tr").evaluateAll((rows) => rows.map((r) => r.getAttribute("data-score-level")))).toEqual(levels);
-    for (const key of ["finding_accepted", "finding_refuted", "review_matched_accept"]) {
-      expect(await scoring.locator(`td[data-score='${key}']`).allTextContents(), key).toEqual(levels.map((level) => points(policy[key]![level]!)));
+    for (const key of columns) {
+      expect(await scoring.locator(`td[data-score='${key}']`).allTextContents(), key).toEqual(levels.map((level) => points(policy[key][level]!)));
     }
+    await expect(scoring.locator("[data-score-question]")).toHaveText(points(policy.follow_up_credit));
+    await expect(scoring.locator("[data-score-duplicate]")).toHaveText(points(policy.review_matched_duplicate));
+    await expect(scoring.locator("[data-score-object-review]")).toHaveText(points(policy.review_matched_object));
+    await expect(scoring).toContainText("names the same original as the decision");
+    await expect(scoring).toContainText("a separate pool goes to reviewers whose refutations counted");
     // A refuted finding costs points: every cell of that column is negative.
     for (const cell of await scoring.locator("td[data-score='finding_refuted']").allTextContents()) expect(cell).toMatch(/^−\d+\.\d{2}$/);
     // Four narrow columns: the whole table is visible on a phone, with nothing to scroll.
@@ -332,18 +487,22 @@ test.describe("leaderboard", () => {
     await expect(join.locator("p")).toHaveCount(1);
     await expect(join.locator("p")).toHaveText("Not on the board yet? Take a task: you are listed from your first lease, and points post after a verified outcome.");
     await expect(join.locator("a[href='/join/']")).toHaveText("How to join →");
-    // Order: the rules, the join line, the ranking, the contributors.
+    // Order: the rules, the join line, the cost-basis visual, the ranking, the rising climbers, the contributors.
     expect(await page.evaluate(() => {
       const after = (a: string, b: string) => !!(document.querySelector(a)!.compareDocumentPosition(document.querySelector(b)!) & Node.DOCUMENT_POSITION_FOLLOWING);
-      return after("[data-lb-rules]", "[data-lb-join]") && after("[data-lb-join]", "[data-ranking]") && after("[data-ranking]", "[data-contributors]");
+      return after("[data-lb-rules]", "[data-lb-join]")
+        && after("[data-lb-join]", "[data-cost-basis]")
+        && after("[data-cost-basis]", "[data-ranking]")
+        && after("[data-ranking]", "[data-rising]")
+        && after("[data-rising]", "[data-contributors]");
     })).toBe(true);
-    // The invitation is on the first screen, on a desktop and on a phone, and the ranking starts on it too.
+    // The invitation is on the first screen, on a desktop and on a phone, and the cost-basis visual starts on it too.
     for (const [width, height] of [[1440, 900], [1366, 768], [390, 844]] as const) {
       await page.setViewportSize({ width, height });
       await page.goto("/leaderboards/");
       const box = (await join.boundingBox())!;
       expect(box.y + box.height, `${width}x${height}`).toBeLessThanOrEqual(height);
-      expect((await page.locator("section[data-ranking] tbody tr").first().boundingBox())!.y, `${width}x${height}`).toBeLessThan(height);
+      expect((await page.locator("[data-cost-basis]").boundingBox())!.y, `${width}x${height}`).toBeLessThan(height);
       expect((await join.locator("a[href='/join/']").boundingBox())!.height, `${width}x${height}`).toBeGreaterThanOrEqual(44);
     }
     await page.setViewportSize({ width: 1280, height: 720 });
@@ -378,6 +537,30 @@ test.describe("leaderboard", () => {
     await expect(page.locator("[data-leaderboard-empty]")).toContainText("No points were posted in the last 7 days.");
     await expect(page.locator("[data-leaderboard-empty] a[href='/join/']")).toHaveCount(1);
   });
+
+  test("/prizes/ renders the 0.10 BTC (10M sats) weekly Top 5 + 0.05 BTC proposal pool, rolling Tuesday 9:00 AM ET cycle, and standings", async ({ page }) => {
+    await page.goto("/prizes/");
+    await expect(page.locator("h1")).toHaveText("Weekly prizes");
+    await expect(page.locator("[data-back-link]")).toHaveText("← Leaderboard");
+    await expect(page.locator("[data-prize-cycle]")).toContainText("Resets every Tuesday at 9:00 AM ET");
+    await expect(page.locator("[data-prize-bucket='leaderboard']")).toContainText("5M sats (0.05 BTC) / week");
+    for (const tier of ["2.5M sats", "1.25M sats", "750k sats", "300k sats", "200k sats"]) {
+      await expect(page.locator("[data-prize-bucket='leaderboard']")).toContainText(tier);
+    }
+    const discBucket = page.locator("[data-prize-bucket='proposal']");
+    await expect(discBucket).toContainText("0.05 BTC (5M sats) / week");
+    await expect(discBucket).toContainText("strong contributions to the ongoing proposal efforts");
+    await expect(discBucket).toContainText("rolls over directly into the following week");
+    await expect(discBucket.locator("[data-proposal-pool]")).toHaveCount(3);
+
+    // No prizes were issued before Inaugural Week 1 (Tue Dec 15, 2026 9:00 AM ET), so no prior cycle section renders.
+    await expect(page.locator("[data-prize-previous]")).toHaveCount(0);
+    await expect(page.locator("[data-prize-empty]")).toContainText("9:00 AM ET");
+    await expect(page.locator("[data-prize-lede]")).toContainText("The project maintainers, at their sole discretion, reserve the right to withhold any and all prizes.");
+    await expect(page.locator("[data-prize-rules] [data-prize-exclusion]")).toContainText("The project maintainers, at their sole discretion, reserve the right to withhold any and all prizes.");
+    expect(await page.locator("main").innerText()).not.toContain("$");
+    expect(await page.locator("main").innerText()).not.toMatch(/[\p{Extended_Pictographic}★☆]/u);
+  });
 });
 
 test.describe("people", () => {
@@ -391,7 +574,19 @@ test.describe("people", () => {
     await expect(rows.locator("a[data-person]")).toHaveCount(n);
     const alice = rows.filter({ has: page.locator("a[href='/people/alice-fixture/']") });
     await expect(alice).toContainText("Maintainer, Expert badge");
+    // Four reviews of findings and one review of a concept.
+    const dave = rows.filter({ has: page.locator("a[href='/people/dave-fixture/']") });
+    await expect(dave.locator("td").nth(4)).toHaveText("5");
     await expect(rows.filter({ has: page.locator("a[href='/people/impl-fixture/']") })).toContainText("Implementer");
+  });
+
+  test("profile declarations use active leases without reviving closed metadata", async ({ page }) => {
+    await page.goto("/people/carol-fixture/");
+    const facts = page.locator("dl[data-person-facts]");
+    await expect(facts).not.toContainText("fixture-model-closed");
+    await expect(facts).toContainText("fixture-model-b");
+    await page.goto("/people/bob-fixture/");
+    await expect(facts).toContainText("fixture-model-active");
   });
 
   test("a person's page: facts as definition rows, then leases, findings, reviews, other work and the ledger as tables", async ({ page }) => {
@@ -405,6 +600,14 @@ test.describe("people", () => {
     await expect(facts.locator("[data-points]")).toContainText("7.00");
     expect(await page.locator("main h2").allTextContents()).toEqual(expect.arrayContaining([expect.stringMatching(/^Active leases\s+\d+$/), expect.stringMatching(/^Findings\s+\d+$/),
       expect.stringMatching(/^Reviews\s+\d+$/), expect.stringMatching(/^Other work\s+\d+$/), expect.stringMatching(/^Points ledger\s+3$/)]));
+    await expect(page.locator("#r-h .bd-h-n")).toHaveText("5");
+    const reviews = page.locator("section[aria-labelledby='r-h'] tbody tr");
+    await expect(reviews).toHaveCount(5);
+    await expect(reviews.locator("td:first-child a[href^='/findings/'][href*='#REV-']")).toHaveCount(4);
+    const concept = reviews.filter({ has: page.locator("a[href='/node/REV-000100/']") });
+    await expect(concept.locator("a[href='/node/CON-one-time-signature/']")).toHaveCount(1);
+    await expect(concept.locator("td:last-child")).toHaveText("Not applicable");
+    await expect(page.locator("section[aria-labelledby='o-h'] a[href='/node/REV-000100/']")).toHaveCount(0);
     const ledger = page.locator("section[aria-labelledby='l-h'] table");
     expect(await ledger.locator("thead th").allTextContents()).toEqual(["Seq", "Time", "Event", "Subject", "Points", "Policy", "Agent"]);
     await expect(ledger.locator("tbody tr")).toHaveCount(3);
@@ -445,7 +648,7 @@ test.describe("across the Board and Leaderboard pages", () => {
     for (const route of FAMILIES) {
       await page.goto(route);
       // An inline link that wraps has one box per line; the smallest box is the one that counts.
-      const links = await page.locator("main").evaluate((m) => [...m.querySelectorAll<HTMLElement>(".table-scroll td a, .bd-card a, .bd-col-more a, .lb-roll a, .lb-join a, .pp-facts a, .more-link a, .filter-row a")]
+      const links = await page.locator("main").evaluate((m) => [...m.querySelectorAll<HTMLElement>(".table-scroll td a, .bd-card a, .bd-col-more a, .lb-roll a, .lb-join a, .lb-prizes-banner a, .pp-facts a, .more-link a, .filter-row a")]
         .filter((a) => a.getClientRects().length > 0)
         .map((a) => ({ text: a.innerText.trim().slice(0, 32), height: Math.min(...[...a.getClientRects()].map((r) => r.height)) })));
       seen += links.length;

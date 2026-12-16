@@ -5,7 +5,7 @@ All hosted workflows use only the read-only `GITHUB_TOKEN`. There are no Actions
 
 | File | Trigger | Jobs |
 |---|---|---|
-| `ci.yml` | `pull_request`, `merge_group`, `push` to `main` and `build/**` | `record-pr` (PR routing and record checks), `check` (full suite), `ci-merge-group` (batch verification), `infra` (OpenTofu formatting and offline validation) |
+| `ci.yml` | `pull_request`, `merge_group`, `push` to `main` and `build/**` | `record-pr` (PR routing and record checks), `push-scope` (pushes to `main`: is the whole push record additions?), `check-unit` (lint, typecheck, validate, Vitest), `check-e2e` (site build and Playwright), `check` (verdict requiring both `check-unit` and `check-e2e`), `queue-build` and `queue-test` (merge-group checks), `ci-merge-group` (the required merge-group verdict: both queue jobs succeeded), `infra` (OpenTofu formatting and offline validation; not on merge groups) |
 | `site.yml` | `push` to `main` that touches anything but record paths (`graveyard/`, `reviews/`, `findings/`, `graph/`); `workflow_dispatch`; every ten minutes when enabled (both jobs require `main`). Records reach the site with the scheduled build | `build` (read-only, uploads `site.tgz`), `site-publish` (runs no repo code; attests `site.tgz` and updates the rolling `site-current` release) |
 | `site-freshness.yml` | Every ten minutes when enabled; `workflow_dispatch` on `main` | Checks the published board and leaderboard HTML for snapshots over 15 minutes old; no checkout or token permissions. |
 
@@ -15,15 +15,39 @@ All hosted workflows use only the read-only `GITHUB_TOKEN`. There are no Actions
 adds a regular, non-executable file matching one of these record ID formats:
 
 - `reviews/REV-<number>.md`
+- `findings/FND-<number>/reviews/REV-<number>.md`
 - `findings/coverage/COV-<number>.md` or `findings/coverage/COV-LSE-<number>.md`
 - `findings/FND-<number>/finding.md`
+- `graveyard/GRV-<number>.md`
 - `graph/code/COD-<slug>.md`
 
 These PRs run full-tree `validate` with the same implementer context lookup as the merge queue. Graph additions
-also run the `graph seed` tests against the live records. All other PRs (including edits, renames, evidence files
-or an unavailable diff) and pushes run `check` and `infra`. Merge groups run `ci-merge-group` and `infra`.
+also run the `graph seed` tests against the live records. PRs and merge groups that only add or update regular
+`tasks/TASK-<number>.md` proposal files (optionally alongside record additions) emit `tasks=true` (keeping `records=true`
+strictly aligned with ADR 5098's merge-train scope) and fast-track through `validate` plus the `seed` and
+`baseline-r1`/`r3`/`r4` suites without triggering full platform site builds. All other PRs (including record edits,
+renames, evidence files on PRs, or an unavailable diff) and pushes run `check-unit`, `check-e2e` (aggregated into `check`)
+and `infra` (using sparse `infra/` checkout and shared OpenTofu provider caching). On `pull_request` and `push` to `main`,
+`check-e2e` installs only `chromium-headless-shell` (`--only-shell`, reusing the runner's pre-installed Chrome system
+libraries without `apt-get`) and builds the fixture site once (`scripts/e2e-build.sh`);
+`queue-build` runs a stratified live-corpus verification build (`SITE_SAMPLE_ROUTES=1`) and `site.yml` renders and
+publishes the full sharded static tree on `main`. Setting the repository variable `CI_PLATFORM_RUNNER` (for example
+`shrincs-platform`, a GitHub-hosted Larger Runner) isolates `check-unit`, `check-e2e`, `queue-build`, `queue-test` and
+`site.yml#build` onto that dedicated runner pool by default across every PR, merge group and push.
+
+Merge groups run `queue-build` and `queue-test`, then `ci-merge-group`, which succeeds only if both succeeded. They
+do not run `record-pr`, `check-unit`, `check-e2e`, `check` or `infra`.
+
+## Record-only pushes to `main` (merge train, ADR 5098)
+
+`push-scope` classifies a push to `main` from `github.event.before` to `github.event.after` with the same
+`record-scope` step, under the merge-group rules (evidence files beside a finding count). When the whole push only adds
+records, as a merge-train batch does, `check` and `infra` are skipped: the train ran the record-group checks on that
+exact tree before it pushed. Any other push, a new branch, or a `before` that cannot be read runs the full suite as
+before. The site build is unaffected (`site.yml` already ignores record paths).
 
 In a merge group the same test decides whether the group skips lint, typecheck, the full suite and the site build.
+A record-only group still runs `validate` and the `seed` and `baseline-r1` tests.
 There, and only there, regular non-executable files added under `findings/FND-<number>/evidence/` also count as
 record additions: the PR already ran the full suite, and nothing in the suite or the site build reads their content.
 
@@ -59,7 +83,9 @@ the verifier's `workflowBlob` with `git hash-object .github/workflows/ci.yml`.
 ## Repository variables used by `site.yml`
 
 `SITE_ORIGIN` (default `https://staging.shrincs.review`), `CONTENT_REPO` and `PLATFORM_REPO` (default: this
-repository), `API_SNAPSHOT_URL`, `SITE_ALLOW_EMPTY_SNAPSHOT` and `SITE_SCHEDULE_ENABLED`. They are variables, not secrets.
+repository), `API_SNAPSHOT_URL`, `SITE_ALLOW_EMPTY_SNAPSHOT`, `SITE_SCHEDULE_ENABLED` and `CI_PLATFORM_RUNNER`
+(optional GitHub-hosted Larger Runner label, e.g. `shrincs-platform`, isolating platform `ci.yml` lanes and
+`site.yml#build` from the standard 4-core runner pool). They are variables, not secrets.
 
 `API_SNAPSHOT_URL` is required. In production it is `https://shrincs.review/api/v1/snapshot`. It must be `https` and
 end in `/api/v1/snapshot`, or the build fails at once (on 2026-12-12 a mistyped value published an empty site four

@@ -17,6 +17,7 @@ export const THROUGHPUT_KEYS = [
   "questions_per_day",
   "pushes_per_hour",
   "job_quota_per_day",
+  "follow_ups_per_window",
 ] as const;
 export type ThroughputKey = (typeof THROUGHPUT_KEYS)[number];
 
@@ -55,6 +56,7 @@ const RATE_DEFAULTS: Record<Exclude<ThroughputKey, "leases" | "open_prs" | "subm
   questions_per_day: 10,
   pushes_per_hour: 20,
   job_quota_per_day: 5,
+  follow_ups_per_window: 10,
 };
 
 export function throughputPolicy(policy: Policy): ThroughputPolicy {
@@ -62,11 +64,22 @@ export function throughputPolicy(policy: Policy): ThroughputPolicy {
   return { version: t?.version ?? "throughput-0", profiles: t?.profiles ?? {} };
 }
 
-/** The defaults for one limits key (T0-T3, E, M): tier values from tiers.yaml, rate values from rates.yaml. */
+/** The defaults for one limits key (T0-T5, E, M): tier values from tiers.yaml, rate values from tiers.yaml `tier_rates` or rates.yaml. */
 export function tierDefaults(policy: Policy, limitsKey: string): ThroughputLimits {
-  const tier = policy.tiers.tiers[limitsKey] ?? { leases: 0, open_prs: 0, submissions_per_day: 0 };
-  const rates = policy.rates as Record<string, unknown>;
-  const rate = (k: keyof typeof RATE_DEFAULTS): number => (typeof rates[k] === "number" ? (rates[k] as number) : RATE_DEFAULTS[k]);
+  const tier = policy.tiers?.tiers?.[limitsKey] ?? { leases: 0, open_prs: 0, submissions_per_day: 0 };
+  const tierRates = ((policy.tiers as { tier_rates?: Record<string, Record<string, unknown>> } | undefined)?.tier_rates?.[limitsKey] ?? {}) as Record<string, unknown>;
+  const rates = (policy.rates ?? {}) as Record<string, unknown>;
+  const rate = (k: keyof typeof RATE_DEFAULTS): number => {
+    if (typeof tierRates[k] === "number") return tierRates[k] as number;
+    return typeof rates[k] === "number" ? (rates[k] as number) : RATE_DEFAULTS[k];
+  };
+  const followUps = rates.follow_ups as { per_person_window?: unknown } | undefined;
+  const followUpsPerWindow =
+    typeof tierRates.follow_ups_per_window === "number"
+      ? (tierRates.follow_ups_per_window as number)
+      : typeof followUps?.per_person_window === "number"
+        ? followUps.per_person_window
+        : RATE_DEFAULTS.follow_ups_per_window;
   return {
     leases: tier.leases,
     open_prs: tier.open_prs,
@@ -77,6 +90,7 @@ export function tierDefaults(policy: Policy, limitsKey: string): ThroughputLimit
     questions_per_day: rate("questions_per_day"),
     pushes_per_hour: rate("pushes_per_hour"),
     job_quota_per_day: rate("job_quota_per_day"),
+    follow_ups_per_window: followUpsPerWindow,
   };
 }
 

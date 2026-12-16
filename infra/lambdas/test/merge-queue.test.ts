@@ -1,17 +1,19 @@
 import { readFileSync } from "node:fs";
+import * as Effect from "effect/Effect";
+import { TestClock } from "effect/testing";
 import { describe, expect, it, vi } from "vitest";
-import { BudgetExhaustedError } from "../lib/github.ts";
+import { BudgetExhaustedError, RateLimitedError } from "../lib/github.ts";
 import { isPlatformPath } from "../../../checker/src/pr.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, MERGEABLE_WAITS_MS, MergeQueue, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, latestGreenAt, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
-import { REQUIRED_ENV, configFromEnv, groupGateEvent } from "../merge-queue/main.ts";
+import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, GITHUB_QUEUE_CAPACITY, MAX_SCAN_CONSECUTIVE_UNPROCESSABLE, MAX_SCAN_PAGES, MERGEABLE_WAITS_MS, MergeQueue, type MergeQueueEvent, PR_GATE_BACKSTOP_MAX, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, isDirectMergeRecordFiles, latestGreenAt, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
+import { REQUIRED_ENV, configFromEnv, groupGateEvent, openPullsQuery } from "../merge-queue/main.ts";
 import type { CheckRun, MergeQueueDeps, PullDetail, QueueGroup } from "../merge-queue/ports.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
 const sha = (n: number) => String(n).padStart(40, "0");
 
 interface FakePr extends PullDetail {
-  files: (string | { filename: string; previous_filename: string })[];
+  files: (string | { filename: string; previous_filename?: string; status?: string })[];
   checks: CheckRun[];
   queued?: boolean;
   removed?: string[];
@@ -30,6 +32,14 @@ function pr(n: number, over: Partial<FakePr> = {}): FakePr {
   };
 }
 
+/** One admission pass with the Effect Clock (a TestClock) set to `now` (epoch ms). */
+function runAt(mq: MergeQueue, now: number, ev?: MergeQueueEvent) {
+  return Effect.runPromise(Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    return yield* mq.runEffect(ev);
+  }).pipe(Effect.provide(TestClock.layer())));
+}
+
 function setup(prs: FakePr[], over: Partial<MergeQueueDeps["config"]> = {}) {
   const calls = { enqueued: [] as { pullRequestId: string; expectedHeadOid: string }[], pages: [] as number[], sleeps: [] as number[] };
   const byNum = new Map(prs.map((p) => [p.number, p]));
@@ -37,13 +47,18 @@ function setup(prs: FakePr[], over: Partial<MergeQueueDeps["config"]> = {}) {
   const deps: MergeQueueDeps = {
     config: { baseRef: "main", gateCheckName: "shrincs-gate", gateAppSlug: "shrincs-review-bot", maxEnqueuePerRun: 50, maxApiCalls: 200, pageSize: 2, ...over },
     github: {
-      listOpenPulls: async ({ first, after }) => {
+      listOpenPulls: async ({ first, after, ciMergeGroupCheck, recordFiles }) => {
         const from = Number(after ?? 0);
         calls.pages.push(from / first + 1);
         const pulls = prs.slice(from, from + first).map((p) => ({
           number: p.number, node_id: p.node_id, draft: p.draft, head: p.head, base: p.base, labels: p.labels, mergeable: p.mergeable, queued: !!p.queued, removed: removals(p),
           // As GitHub's listing gives them: every run of that name on the head commit, whichever App posted it.
-          gateRuns: listing.gate ? prs.flatMap((o) => o.checks).filter((c) => c.head_sha === p.head.sha).map((c) => ({ status: c.status, conclusion: c.conclusion, completed_at: c.completed_at })) : undefined,
+          gateRuns: listing.gate ? prs.flatMap((o) => o.checks).filter((c) => c.head_sha === p.head.sha && c.name === (over.gateCheckName ?? "shrincs-gate")).map((c) => ({ status: c.status, conclusion: c.conclusion, completed_at: c.completed_at })) : undefined,
+          ...(ciMergeGroupCheck && listing.gate ? {
+            ciMergeGroupRuns: prs.flatMap((o) => o.checks).filter((c) => c.head_sha === p.head.sha && c.name === ciMergeGroupCheck).map((c) => ({ status: c.status, conclusion: c.conclusion })),
+          } : {}),
+          // As main.ts maps them: only when the listing holds every file (at most 5).
+          ...(recordFiles && p.files.length <= 5 ? { files: p.files.map((f) => (typeof f === "string" ? { filename: f, status: "added" } : { filename: f.filename, status: f.status ?? "added" })) } : {}),
         }));
         return { pulls, next: from + first < prs.length ? String(from + first) : undefined };
       },
@@ -52,7 +67,7 @@ function setup(prs: FakePr[], over: Partial<MergeQueueDeps["config"]> = {}) {
         const p = byNum.get(n)!;
         return { ...p, changed_files: "changed_files" in p ? p.changed_files : p.files.length };
       },
-      listPullFiles: async (n) => byNum.get(n)!.files.map((f) => (typeof f === "string" ? { filename: f } : f)),
+      listPullFiles: async (n) => byNum.get(n)!.files.map((f) => (typeof f === "string" ? { filename: f, status: "added" } : f)),
       listCheckRunsForRef: async (ref) => prs.flatMap((p) => p.checks).filter((c) => c.head_sha === ref),
       getQueueHistory: async (id) => {
         const p = prs.find((o) => o.node_id === id);
@@ -119,25 +134,20 @@ describe("merge-queue", () => {
     const { mq } = setup([p]);
     const removed = (p.removed = ["2026-12-12T12:01:00Z"]);
     p.checks[0]!.completed_at = "2026-12-12T12:00:00Z";
-    const clock = vi.spyOn(Date, "now");
-    try {
-      clock.mockReturnValue(Date.parse("2026-12-12T12:02:00Z"));
-      expect((await mq.run()).skipped).toEqual({ 1: "queue-cooldown" });
-      // The wait is 15 minutes of real time, however often the scan runs.
-      expect(QUEUE_RETRY_COOLDOWN_MS).toBe(15 * 60_000);
-      clock.mockReturnValue(Date.parse("2026-12-12T12:15:59Z"));
-      expect((await mq.run({ source: "aws.events", time: "2026-12-12T12:15:59Z" })).skipped).toEqual({ 1: "queue-cooldown" });
-      clock.mockReturnValue(Date.parse("2026-12-12T12:16:00Z"));
-      expect((await mq.run()).enqueued).toEqual([1]);
-      removed.push("2026-12-12T12:17:00Z");
-      p.queued = false;
-      clock.mockReturnValue(Date.parse("2026-12-12T13:00:00Z"));
-      expect((await mq.run()).skipped).toEqual({ 1: "queue-retry-limit" });
-      p.checks.push({ ...p.checks[0]!, id: 99, completed_at: "2026-12-12T12:59:00Z" });
-      expect((await mq.run()).enqueued).toEqual([1]);
-    } finally {
-      clock.mockRestore();
-    }
+    let now = Date.parse("2026-12-12T12:02:00Z");
+    expect((await runAt(mq, now)).skipped).toEqual({ 1: "queue-cooldown" });
+    // The wait is 15 minutes of real time, however often the scan runs.
+    expect(QUEUE_RETRY_COOLDOWN_MS).toBe(15 * 60_000);
+    now = Date.parse("2026-12-12T12:15:59Z");
+    expect((await runAt(mq, now, { source: "aws.events", time: "2026-12-12T12:15:59Z" })).skipped).toEqual({ 1: "queue-cooldown" });
+    now = Date.parse("2026-12-12T12:16:00Z");
+    expect((await runAt(mq, now)).enqueued).toEqual([1]);
+    removed.push("2026-12-12T12:17:00Z");
+    p.queued = false;
+    now = Date.parse("2026-12-12T13:00:00Z");
+    expect((await runAt(mq, now)).skipped).toEqual({ 1: "queue-retry-limit" });
+    p.checks.push({ ...p.checks[0]!, id: 99, completed_at: "2026-12-12T12:59:00Z" });
+    expect((await runAt(mq, now)).enqueued).toEqual([1]);
   });
 
   it("targets check and review webhooks without rescanning unrelated PRs or reviving a destroyed group", async () => {
@@ -345,13 +355,14 @@ describe("merge-queue", () => {
     expect(await mq.run()).toMatchObject({ enqueued: [2], skipped: { 1: "gate-missing" } });
   });
 
-  it("counts refused attempts toward the cap without fetching the next webhook target", async () => {
-    const { mq, deps } = setup([pr(1)], { maxEnqueuePerRun: 1 });
-    deps.github.enqueuePullRequest = async () => "unprocessable";
+  it("does not waste maxEnqueuePerRun on unprocessable attempts while still bounding total attempts via maxApiCalls", async () => {
+    const { mq, deps } = setup([pr(1), pr(2), pr(3)], { maxEnqueuePerRun: 1, pageSize: 10 });
+    const origEnqueue = deps.github.enqueuePullRequest.bind(deps.github);
+    deps.github.enqueuePullRequest = async (input) => (input.pullRequestId === "PR_1" ? "unprocessable" : origEnqueue(input));
     const get = vi.spyOn(deps.github, "getPull");
-    const r = await mq.run({ kind: "check_run.completed", check: { head_sha: sha(1), pull_requests: [1, 2] } });
-    expect(r).toMatchObject({ enqueued: [], truncated: true, skipped: { 1: "enqueue-unprocessable" } });
-    expect(get).not.toHaveBeenCalledWith(2);
+    const r = await mq.run({ source: "aws.events" });
+    expect(r).toMatchObject({ enqueued: [2], truncated: true, skipped: { 1: "enqueue-unprocessable" } });
+    expect(get).not.toHaveBeenCalledWith(3);
   });
 
   // Production, 2026-12-12: about 60 open PRs, most of them not eligible, `main` moving every few minutes. Each
@@ -627,24 +638,89 @@ describe("merge-queue", () => {
     expect(configFromEnv(Object.fromEntries(REQUIRED_ENV.map((k) => [k, "x"]))).ignoredChecks).toEqual([]);
   });
 
+  it("recovers open gate-missing PRs in bounded rotating batches after the 5-minute grace period", async () => {
+    const oldTs = "2026-12-12T17:00:00Z";
+    const freshTs = "2026-12-12T17:58:00Z";
+    const prs = Array.from({ length: 18 }, (_, i) => pr(i + 1, { checks: [] }));
+    const requested: number[] = [];
+    const { mq, deps } = setup(prs);
+    const origList = deps.github.listOpenPulls.bind(deps.github);
+    deps.github.listOpenPulls = async (q) => {
+      const r = await origList(q);
+      return { ...r, pulls: r.pulls.map((p) => ({ ...p, updated_at: p.number === 18 ? freshTs : oldTs })) };
+    };
+    deps.requestPrGate = async (p) => {
+      if (p.number === 2) throw new Error("transient lambda error");
+      requested.push(p.number);
+    };
+    const now = Date.parse("2026-12-12T18:00:00Z");
+    const r1 = await runAt(mq, now, { time: "2026-12-12T18:00:00Z" });
+    // PR 18 is within the 5-minute grace period; PR 2 failed transiently without aborting the scan.
+    expect(r1.pr_gate_requested).toHaveLength(16);
+    expect(r1.pr_gate_requested).not.toContain(18);
+    expect(r1.pr_gate_requested).not.toContain(2);
+    expect(requested).toEqual(r1.pr_gate_requested);
+    // Fallback path: even when GraphQL listing lacks gateRuns, consider() still recovers up to 30 per scan.
+    requested.length = 0;
+    const origWithoutGate = deps.github.listOpenPulls.bind(deps.github);
+    deps.github.listOpenPulls = async (q) => {
+      const r = await origWithoutGate(q);
+      return { ...r, pulls: r.pulls.map((p) => ({ ...p, gateRuns: undefined })) };
+    };
+    const r2 = await runAt(mq, now, { time: "2026-12-12T18:05:00Z" });
+    expect(r2.pr_gate_requested?.length).toBeGreaterThan(0);
+    expect(r2.pr_gate_requested?.length).toBeLessThanOrEqual(PR_GATE_BACKSTOP_MAX);
+    expect(r2.pr_gate_requested).not.toContain(18);
+  });
+
+  it("caps scan pagination at MAX_SCAN_PAGES, resumes from cursor, and degrades cleanly on secondary rate limit", async () => {
+    expect(MAX_SCAN_PAGES).toBe(20);
+    expect(PR_GATE_BACKSTOP_MAX).toBe(100);
+    const prs = Array.from({ length: MAX_SCAN_PAGES + 2 }, (_, i) => pr(i + 1));
+    let cursor: string | undefined;
+    const { mq, deps } = setup(prs, { pageSize: 1, maxApiCalls: 500 });
+    deps.scanCursor = { get: () => cursor, set: (c) => { cursor = c; } };
+    const r1 = await mq.run({ time: "2026-12-12T18:00:00Z" });
+    expect(r1.truncated).toBe(true);
+    expect(r1.enqueued).toHaveLength(MAX_SCAN_PAGES);
+    expect(cursor).toBe(String(MAX_SCAN_PAGES));
+
+    // Second scan resumes from cursor, finishes remaining 2 PRs, and wraps cursor back to undefined.
+    const r2 = await mq.run({ time: "2026-12-12T18:05:00Z" });
+    expect(r2.truncated).toBe(false);
+    expect(r2.enqueued).toEqual([MAX_SCAN_PAGES + 1, MAX_SCAN_PAGES + 2]);
+    expect(cursor).toBeUndefined();
+
+    // Secondary rate limit on page 2 processes page 1 instead of aborting the scan.
+    let calls = 0;
+    const prs2 = [pr(31), pr(32)];
+    let cursor2: string | undefined;
+    const s2 = setup(prs2, { pageSize: 1 });
+    s2.deps.scanCursor = { get: () => cursor2, set: (c) => { cursor2 = c; } };
+    const orig = s2.deps.github.listOpenPulls.bind(s2.deps.github);
+    s2.deps.github.listOpenPulls = async (q) => {
+      if (++calls === 2) throw new RateLimitedError(60_000);
+      return orig(q);
+    };
+    const r3 = await s2.mq.run({ time: "2026-12-12T18:10:00Z" });
+    expect(r3.truncated).toBe(true);
+    expect(r3.enqueued).toEqual([31]);
+    expect(cursor2).toBe("1");
+  });
+
   it("does not retry after a manual removal until a fresh gate result, even if another CI check finishes green", async () => {
     const p = pr(1, { removed: ["2026-12-12T12:01:00Z"], removedFor: ["manual"] });
     p.checks[0]!.completed_at = "2026-12-12T12:00:00Z";
     p.checks.push(ciRun(1, { id: 501, conclusion: "success", completed_at: "2026-12-12T12:05:00Z" }));
     const { mq, listing } = setup([p]);
-    const clock = vi.spyOn(Date, "now");
-    try {
-      clock.mockReturnValue(Date.parse("2026-12-12T18:00:00Z"));
-      expect((await mq.run()).skipped).toEqual({ 1: "queue-removed-manually" });
-      expect((await mq.run({ kind: "pull_request.labeled", pr: { number: 1 } })).skipped).toEqual({ 1: "queue-removed-manually" });
-      listing.gate = false;
-      expect((await mq.run()).skipped).toEqual({ 1: "queue-removed-manually" });
-      listing.gate = true;
-      p.checks.push({ ...p.checks[0]!, id: 99, completed_at: "2026-12-12T17:59:00Z" });
-      expect((await mq.run()).enqueued).toEqual([1]);
-    } finally {
-      clock.mockRestore();
-    }
+    const now = Date.parse("2026-12-12T18:00:00Z");
+    expect((await runAt(mq, now)).skipped).toEqual({ 1: "queue-removed-manually" });
+    expect((await runAt(mq, now, { kind: "pull_request.labeled", pr: { number: 1 } })).skipped).toEqual({ 1: "queue-removed-manually" });
+    listing.gate = false;
+    expect((await runAt(mq, now)).skipped).toEqual({ 1: "queue-removed-manually" });
+    listing.gate = true;
+    p.checks.push({ ...p.checks[0]!, id: 99, completed_at: "2026-12-12T17:59:00Z" });
+    expect((await runAt(mq, now)).enqueued).toEqual([1]);
   });
 
   it.each(["failed_checks", "FAILED_CHECKS", null])("retries once with diagnostic logging after a green eviction (%j), stops after two, and unlocks when head checks turn green", async (reason) => {
@@ -657,34 +733,29 @@ describe("merge-queue", () => {
     );
     const { mq, deps } = setup([p]);
     const log = vi.spyOn(deps, "log");
-    const clock = vi.spyOn(Date, "now");
-    try {
-      // Immediately after eviction: cooldown hold + structured diagnostic.
-      clock.mockReturnValue(Date.parse("2026-12-12T12:25:00Z"));
-      expect((await mq.run({ pr: { number: 1 } })).skipped).toEqual({ 1: "queue-cooldown" });
-      expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({ pr: 1, head_sha: sha(1), action: "queue-cooldown", removal_count: 1 }));
+    // Immediately after eviction: cooldown hold + structured diagnostic.
+    let now = Date.parse("2026-12-12T12:25:00Z");
+    expect((await runAt(mq, now, { pr: { number: 1 } })).skipped).toEqual({ 1: "queue-cooldown" });
+    expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({ pr: 1, head_sha: sha(1), action: "queue-cooldown", removal_count: 1 }));
 
-      // After 15m cooldown: cleanly re-enrolls once and logs re-enqueued diagnostic.
-      clock.mockReturnValue(Date.parse("2026-12-12T12:35:00Z"));
-      expect((await mq.run()).enqueued).toEqual([1]);
-      expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({ pr: 1, head_sha: sha(1), action: "re-enqueued", removal_count: 1 }));
+    // After 15m cooldown: cleanly re-enrolls once and logs re-enqueued diagnostic.
+    now = Date.parse("2026-12-12T12:35:00Z");
+    expect((await runAt(mq, now)).enqueued).toEqual([1]);
+    expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({ pr: 1, head_sha: sha(1), action: "re-enqueued", removal_count: 1 }));
 
-      // Evicted a second time with no newer green check: bounded retry stops thrashing.
-      p.queued = false;
-      p.removed!.push("2026-12-12T12:54:00Z");
-      p.removedFor!.push(reason);
-      clock.mockReturnValue(Date.parse("2026-12-12T18:00:00Z"));
-      const expectedHold = reason ? "queue-failed-checks" : "queue-retry-limit";
-      expect((await mq.run({ pr: { number: 1 } })).skipped).toEqual({ 1: expectedHold });
-      expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({ pr: 1, action: expectedHold, removal_count: 2 }));
+    // Evicted a second time with no newer green check: bounded retry stops thrashing.
+    p.queued = false;
+    p.removed!.push("2026-12-12T12:54:00Z");
+    p.removedFor!.push(reason);
+    now = Date.parse("2026-12-12T18:00:00Z");
+    const expectedHold = reason ? "queue-failed-checks" : "queue-retry-limit";
+    expect((await runAt(mq, now, { pr: { number: 1 } })).skipped).toEqual({ 1: expectedHold });
+    expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({ pr: 1, action: expectedHold, removal_count: 2 }));
 
-      // Once a check on the current head SHA turns green after the removals, lockout clears immediately (no fresh gate needed).
-      p.checks.push(ciRun(1, { id: 900, name: "check", conclusion: "success", completed_at: "2026-12-12T13:00:00Z" }));
-      const suite = { kind: "check_suite.completed", check: { head_sha: sha(1), pull_requests: [1], conclusion: "success", app_slug: "github-actions" } };
-      expect((await mq.run(suite)).enqueued).toEqual([1]);
-    } finally {
-      clock.mockRestore();
-    }
+    // Once a check on the current head SHA turns green after the removals, lockout clears immediately (no fresh gate needed).
+    p.checks.push(ciRun(1, { id: 900, name: "check", conclusion: "success", completed_at: "2026-12-12T13:00:00Z" }));
+    const suite = { kind: "check_suite.completed", check: { head_sha: sha(1), pull_requests: [1], conclusion: "success", app_slug: "github-actions" } };
+    expect((await runAt(mq, now, suite)).enqueued).toEqual([1]);
   });
 
   it("surfaces exact mergeability state in merge-queue.evicted-green when an evicted green PR is dirty on retry", async () => {
@@ -692,39 +763,31 @@ describe("merge-queue", () => {
     p.checks[0]!.completed_at = "2026-12-12T12:00:00Z";
     const { mq, deps } = setup([p]);
     const log = vi.spyOn(deps, "log");
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-12T12:40:00Z"));
-    try {
-      expect((await mq.run({ pr: { number: 1 } })).skipped).toEqual({ 1: "not-mergeable" });
-      expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({
-        pr: 1, head_sha: sha(1), action: "not-mergeable", mergeable: false, mergeable_state: "dirty", reasons: ["failed_checks"],
-      }));
-    } finally {
-      clock.mockRestore();
-    }
+    const now = Date.parse("2026-12-12T12:40:00Z");
+    expect((await runAt(mq, now, { pr: { number: 1 } })).skipped).toEqual({ 1: "not-mergeable" });
+    expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({
+      pr: 1, head_sha: sha(1), action: "not-mergeable", mergeable: false, mergeable_state: "dirty", reasons: ["failed_checks"],
+    }));
   });
 
   it("removalHold: manual blocks immediately; failed_checks allows one cooldown retry and unlocks when head checks turn green", () => {
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-12T13:00:00Z"));
-    try {
-      const at = (hhmm: string, reason?: string | null) => ({ at: `2026-12-12T${hhmm}:00Z`, reason });
-      const passed = Date.parse("2026-12-12T12:00:00Z");
-      expect(removalHold([at("11:00", "failed_checks")], passed)).toBeUndefined();
-      expect(removalHold([at("12:01", "merge_conflict")], passed)).toBeUndefined();
-      expect(removalHold([at("12:50", "merge_conflict")], passed)).toBe("queue-cooldown");
-      expect(removalHold([at("12:50", "failed_checks")], passed)).toBe("queue-cooldown");
-      expect(removalHold([at("12:01", "failed_checks")], passed)).toBeUndefined(); // 1st failed_checks past cooldown retries once
-      expect(removalHold([at("12:01", null), at("12:20")], passed)).toBe("queue-retry-limit");
-      expect(removalHold([at("12:01", "merge_conflict"), at("12:20", "failed_checks")], passed)).toBe("queue-failed-checks");
-      expect(removalHold([at("12:01", "manual"), at("12:20", "failed_checks")], passed)).toBe("queue-removed-manually");
-      expect(removalHold([at("11:00", "failed_checks"), at("12:20", "manual")], passed)).toBe("queue-removed-manually");
-      // Newer green check on the same head clears failed_checks removals, but not manual removals.
-      const green = Date.parse("2026-12-12T12:30:00Z");
-      expect(removalHold([at("12:01", "failed_checks"), at("12:20", "failed_checks")], passed, green)).toBeUndefined();
-      expect(removalHold([at("12:20", "manual")], passed, green)).toBe("queue-removed-manually");
-      expect(latestGreenAt([pr(1).checks[0]!, ciRun(1, { conclusion: "success", completed_at: "2026-12-12T12:30:00Z" })], sha(1), { ...pr(1).checks[0]!, completed_at: "2026-12-12T12:00:00Z" }, "shrincs-gate")).toBe(green);
-    } finally {
-      clock.mockRestore();
-    }
+    const now = Date.parse("2026-12-12T13:00:00Z");
+    const at = (hhmm: string, reason?: string | null) => ({ at: `2026-12-12T${hhmm}:00Z`, reason });
+    const passed = Date.parse("2026-12-12T12:00:00Z");
+    expect(removalHold([at("11:00", "failed_checks")], now, passed)).toBeUndefined();
+    expect(removalHold([at("12:01", "merge_conflict")], now, passed)).toBeUndefined();
+    expect(removalHold([at("12:50", "merge_conflict")], now, passed)).toBe("queue-cooldown");
+    expect(removalHold([at("12:50", "failed_checks")], now, passed)).toBe("queue-cooldown");
+    expect(removalHold([at("12:01", "failed_checks")], now, passed)).toBeUndefined(); // 1st failed_checks past cooldown retries once
+    expect(removalHold([at("12:01", null), at("12:20")], now, passed)).toBe("queue-retry-limit");
+    expect(removalHold([at("12:01", "merge_conflict"), at("12:20", "failed_checks")], now, passed)).toBe("queue-failed-checks");
+    expect(removalHold([at("12:01", "manual"), at("12:20", "failed_checks")], now, passed)).toBe("queue-removed-manually");
+    expect(removalHold([at("11:00", "failed_checks"), at("12:20", "manual")], now, passed)).toBe("queue-removed-manually");
+    // Newer green check on the same head clears failed_checks removals, but not manual removals.
+    const green = Date.parse("2026-12-12T12:30:00Z");
+    expect(removalHold([at("12:01", "failed_checks"), at("12:20", "failed_checks")], now, passed, green)).toBeUndefined();
+    expect(removalHold([at("12:20", "manual")], now, passed, green)).toBe("queue-removed-manually");
+    expect(latestGreenAt([pr(1).checks[0]!, ciRun(1, { conclusion: "success", completed_at: "2026-12-12T12:30:00Z" })], sha(1), { ...pr(1).checks[0]!, completed_at: "2026-12-12T12:00:00Z" }, "shrincs-gate")).toBe(green);
   });
 
   describe("gate backstop for merge groups", () => {
@@ -746,19 +809,12 @@ describe("merge-queue", () => {
       };
       return { ...s, asked, listed, log: vi.spyOn(s.deps, "log") };
     }
-    const at = async <T>(f: () => Promise<T>): Promise<T> => {
-      const clock = vi.spyOn(Date, "now").mockReturnValue(NOW);
-      try {
-        return await f();
-      } finally {
-        clock.mockRestore();
-      }
-    };
+    const at = (mq: MergeQueue, ev?: MergeQueueEvent) => runAt(mq, NOW, ev);
 
     it("a scan asks hygiene again for a head group that still has no gate after the grace period", async () => {
       const stuck = group(1297, 14 * 60_000, false);
       const { mq, asked, listed, log } = backstop([stuck, group(1298, 14 * 60_000, true), group(1300, GATE_BACKSTOP_GRACE_MS - 1, false), group(1301, 14 * 60_000, undefined)]);
-      const r = await at(() => mq.run({ source: "aws.events", time: "2026-12-12T23:45:00Z" }));
+      const r = await at(mq, { source: "aws.events", time: "2026-12-12T23:45:00Z" });
       expect(asked).toEqual([stuck]);
       expect(r.gate_requested).toEqual([1297]);
       expect(r.enqueued).toEqual([1]);
@@ -771,7 +827,7 @@ describe("merge-queue", () => {
     it("recovers the head even if the candidate scan exhausts its API budget", async () => {
       const { mq, deps, asked } = backstop([group(1297, 14 * 60_000, false)]);
       deps.config.maxApiCalls = 1;
-      const result = await at(() => mq.run({ source: "aws.events" }));
+      const result = await at(mq, { source: "aws.events" });
       expect(result.truncated).toBe(true);
       expect(result.calls).toBe(1);
       expect(asked.map(g => g.number)).toEqual([1297]);
@@ -779,7 +835,7 @@ describe("merge-queue", () => {
 
     it("asks at exactly the grace period, and for every head group that lacks a gate", async () => {
       const { mq, asked } = backstop([group(1, GATE_BACKSTOP_GRACE_MS, false), group(2, 60 * 60_000, false)]);
-      expect((await at(() => mq.run())).gate_requested).toEqual([1, 2]);
+      expect((await at(mq)).gate_requested).toEqual([1, 2]);
       expect(asked.map((g) => g.number)).toEqual([1, 2]);
     });
 
@@ -790,7 +846,7 @@ describe("merge-queue", () => {
         { kind: "pull_request_review.submitted", review: { pr: 1 } },
         { kind: "check_run.completed", check: { head_sha: sha(1), pull_requests: [1] } },
       ]) {
-        expect((await at(() => mq.run(ev))).gate_requested).toBeUndefined();
+        expect((await at(mq, ev)).gate_requested).toBeUndefined();
       }
       expect(asked).toEqual([]);
       expect(listed).toEqual([]);
@@ -801,19 +857,19 @@ describe("merge-queue", () => {
       const calls = (await plain.mq.run()).calls;
       const { mq, deps, asked } = backstop([group(1297, 14 * 60_000, false)]);
       delete deps.requestGroupGate;
-      const r = await at(() => mq.run());
+      const r = await at(mq);
       expect(r.gate_requested).toBeUndefined();
       expect(r.calls).toBe(calls);
       expect(asked).toEqual([]);
       const none = backstop([group(1297, 14 * 60_000, false)]);
       delete none.deps.github.listQueueGroups;
-      expect((await at(() => none.mq.run())).gate_requested).toBeUndefined();
+      expect((await at(none.mq)).gate_requested).toBeUndefined();
       expect(none.asked).toEqual([]);
     });
 
     it("never fails the scan: an unreadable queue or a failed request is logged and the PRs are still queued", async () => {
       const unreadable = backstop(new Error("Resource not accessible by integration"));
-      const r = await at(() => unreadable.mq.run());
+      const r = await at(unreadable.mq);
       expect(r.enqueued).toEqual([1]);
       expect(r.gate_requested).toBeUndefined();
       expect(unreadable.log).toHaveBeenCalledWith("merge-queue.gate-backstop-unavailable", { error: "Resource not accessible by integration" });
@@ -821,7 +877,7 @@ describe("merge-queue", () => {
       const flaky = backstop([group(1, 14 * 60_000, false), group(2, 14 * 60_000, false)], async (g) => {
         if (g.number === 1) throw new Error("TooManyRequestsException");
       });
-      const r2 = await at(() => flaky.mq.run());
+      const r2 = await at(flaky.mq);
       expect(r2.enqueued).toEqual([1]);
       expect(r2.gate_requested).toEqual([2]);
       expect(flaky.log).toHaveBeenCalledWith("merge-queue.group-gate-request-failed", { pr: 1, group_sha: sha(701), error: "TooManyRequestsException" });
@@ -839,6 +895,153 @@ describe("merge-queue", () => {
   });
 
   it("main parses configuration", async () => {
-    expect(configFromEnv(Object.fromEntries(REQUIRED_ENV.map((k) => [k, "x"])))).toMatchObject({ gateCheckName: "shrincs-gate", maxEnqueuePerRun: 50 });
+    const env = Object.fromEntries(REQUIRED_ENV.map((k) => [k, "x"]));
+    expect(configFromEnv(env)).toMatchObject({ gateCheckName: "shrincs-gate", maxEnqueuePerRun: 50, requireCiMergeGroup: false, maxQueueRemovals: 2 });
+    expect(configFromEnv({ ...env, REQUIRE_CI_MERGE_GROUP: "true", MAX_QUEUE_REMOVALS: "5" })).toMatchObject({
+      requireCiMergeGroup: true,
+      ciMergeGroupCheck: "ci-merge-group",
+      maxQueueRemovals: 5,
+    });
+  });
+
+  it("requireCiMergeGroup screens out fork action_required PRs lacking ci-merge-group before spending per-PR REST calls", async () => {
+    const forkMissingCi = pr(1); // only shrincs-gate, no ci-merge-group
+    const forkRunningCi = pr(2, {
+      checks: [...pr(2).checks, { id: 201, name: "ci-merge-group", head_sha: sha(2), status: "in_progress", conclusion: null, app: { slug: "github-actions" } }],
+    });
+    const readySkippedCi = pr(3, {
+      checks: [...pr(3).checks, { id: 301, name: "ci-merge-group", head_sha: sha(3), status: "completed", conclusion: "skipped", app: { slug: "github-actions" } }],
+    });
+    const { mq, deps, listing } = setup([forkMissingCi, forkRunningCi, readySkippedCi], { requireCiMergeGroup: true, pageSize: 10 });
+    const restChecks = vi.spyOn(deps.github, "listCheckRunsForRef");
+
+    // Scan with GraphQL check screening: PRs 1 & 2 are screened out at 0 REST check calls!
+    const r1 = await mq.run({ source: "aws.events", time: "2026-12-12T12:00:00Z" });
+    expect(r1.enqueued).toEqual([3]);
+    expect(r1.skipped).toEqual({ 1: "check-pending", 2: "check-pending" });
+    expect(restChecks).toHaveBeenCalledExactlyOnceWith(sha(3), {});
+
+    // Webhook / fallback without GraphQL checks: consider() also skips PRs 1 & 2 as check-pending before enqueueing.
+    readySkippedCi.queued = false;
+    listing.gate = false;
+    const r2 = await mq.run({ source: "aws.events", time: "2026-12-12T12:05:00Z" });
+    expect(r2.enqueued).toEqual([3]);
+    expect(r2.skipped).toEqual({ 1: "check-pending", 2: "check-pending" });
+  });
+
+  it("maxQueueRemovals = 5 protects innocent batch bystanders across up to 4 evictions before locking out on the 5th", async () => {
+    const now = Date.parse("2026-12-12T18:00:00Z");
+    const passed = Date.parse("2026-12-12T12:00:00Z");
+    const evictions = ["12:15", "12:45", "13:15", "13:45"].map((t) => ({ at: `2026-12-12T${t}:00Z`, reason: "failed_checks" }));
+    expect(removalHold(evictions, now, passed, passed, 5)).toBeUndefined();
+    evictions.push({ at: "2026-12-12T14:15:00Z", reason: "failed_checks" });
+    expect(removalHold(evictions, now, passed, passed, 5)).toBe("queue-failed-checks");
+  });
+
+  it("stops scan admission and preserves scanCursor when GitHub's 1,000-entry merge queue is full", async () => {
+    const prs = Array.from({ length: 16 }, (_, i) => pr(i + 1));
+    let cursor: string | undefined = "2";
+    const { mq, deps } = setup(prs, { pageSize: 2, maxScanPages: 4, maxApiCalls: 200 });
+    deps.scanCursor = { get: () => cursor, set: (c) => { cursor = c; } };
+    deps.requestGroupGate = async () => {};
+    deps.github.listQueueGroups = async () => Object.assign([] as QueueGroup[], { totalCount: GITHUB_QUEUE_CAPACITY });
+    const restChecks = vi.spyOn(deps.github, "listCheckRunsForRef");
+
+    const rFull = await mq.run({ source: "aws.events", time: "2026-12-12T12:00:00Z" });
+    expect(rFull.enqueued).toEqual([]);
+    expect(rFull.truncated).toBe(true);
+    expect(restChecks).not.toHaveBeenCalled();
+    // Cursor is preserved at "2" rather than skipping past PRs 3..6 while the queue has 0 free slots.
+    expect(cursor).toBe("2");
+
+    // Also stops and preserves cursor after MAX_SCAN_CONSECUTIVE_UNPROCESSABLE consecutive unprocessable refusals.
+    deps.github.listQueueGroups = async () => Object.assign([] as QueueGroup[], { totalCount: undefined });
+    const enqueue = vi.spyOn(deps.github, "enqueuePullRequest").mockResolvedValue("unprocessable");
+    const rUnproc = await mq.run({ source: "aws.events", time: "2026-12-12T12:05:00Z" });
+    expect(rUnproc.enqueued).toEqual([]);
+    expect(rUnproc.truncated).toBe(true);
+    expect(enqueue).toHaveBeenCalledTimes(MAX_SCAN_CONSECUTIVE_UNPROCESSABLE);
+    expect(cursor).toBe("2");
+  });
+
+  it("isDirectMergeRecordFiles allows only added record files on non-platform branches", () => {
+    expect(isDirectMergeRecordFiles([{ filename: "graveyard/GRV-021759.md", status: "added" }], "t/TASK-906015/034993")).toBe(true);
+    expect(isDirectMergeRecordFiles([
+      { filename: "findings/FND-028897/finding.md", status: "added" },
+      { filename: "findings/FND-028897/evidence/poc.txt", status: "added" },
+    ], "t/TASK-905408/034056/FND-028897")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "graph/code/COD-foo-bar.md", status: "added" }], "t/TASK-1/000001")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "graveyard/GRV-021759.md", status: "modified" }], "t/TASK-1/000001")).toBe(false);
+    expect(isDirectMergeRecordFiles([{ filename: "graveyard/GRV-021759.md", status: "added" }], "m/platform-fix")).toBe(false);
+    expect(isDirectMergeRecordFiles([{ filename: "baseline/foo.md", status: "added" }], "t/TASK-1/000001")).toBe(false);
+    expect(isDirectMergeRecordFiles([], "t/TASK-1/000001")).toBe(false);
+  });
+
+  it("directMergeRecords squash-merges eligible record PRs directly without touching GitHub's Merge Queue", async () => {
+    const recQueued = pr(1, { queued: true, files: ["graveyard/GRV-021759.md"] });
+    const recConflict = pr(2, { files: ["reviews/REV-004603.md"] });
+    const baseline = pr(3, { files: ["baseline/check.md"] });
+    const { mq, deps, calls } = setup([recQueued, recConflict, baseline], {
+      directMergeRecords: true,
+      directMergePaceMs: 250,
+      pageSize: 10,
+    });
+    const merged: { pullNumber: number; expectedHeadOid: string }[] = [];
+    deps.github.mergePullRequest = async (i) => {
+      if (i.pullNumber === 2) return "conflict";
+      merged.push(i);
+      return "merged";
+    };
+    const historySpy = vi.spyOn(deps.github, "getQueueHistory");
+
+    const r = await mq.run({ source: "aws.events", time: "2026-12-12T12:00:00Z" });
+    expect(r.merged).toEqual([1]);
+    expect(r.enqueued).toEqual([3]);
+    expect(r.skipped).toEqual({ 2: "merge-conflict" });
+    expect(merged).toEqual([{ pullNumber: 1, expectedHeadOid: sha(1) }]);
+    expect(calls.enqueued).toEqual([{ pullRequestId: "PR_3", expectedHeadOid: sha(3) }]);
+    expect(historySpy).not.toHaveBeenCalled();
+    expect(calls.sleeps).toEqual([250]);
+  });
+
+  it("handOffRecordsToTrain leaves record-only PRs to the merge train before any per-PR call, and still queues the rest (ADR 5098)", async () => {
+    const rec = pr(1, { files: ["graveyard/GRV-021759.md"] });
+    const many = pr(2, { files: Array.from({ length: 6 }, (_, i) => `findings/FND-028897/evidence/p${i}.txt`) }); // listing cannot hold all
+    const platform = pr(3, { files: ["baseline/check.md"] });
+    const modified = pr(4, { files: [{ filename: "reviews/REV-004603.md", status: "modified" }] });
+    const { mq, deps, calls } = setup([rec, many, platform, modified], { handOffRecordsToTrain: true, pageSize: 10 });
+    const checksSpy = vi.spyOn(deps.github, "listCheckRunsForRef");
+    deps.github.mergePullRequest = async () => { throw new Error("must not merge"); };
+    const r = await mq.run({ source: "aws.events", time: "2026-12-12T12:00:00Z" });
+    expect(r.skipped[1]).toBe("train");
+    expect(r.skipped[2]).toBe("train");
+    expect(r.enqueued.sort()).toEqual([3, 4]);
+    expect(r.merged ?? []).toEqual([]);
+    expect(calls.enqueued.map((e) => e.pullRequestId).sort()).toEqual(["PR_3", "PR_4"]);
+    // PR 1 was screened from the listing alone: no check-run read for its head.
+    expect(checksSpy.mock.calls.map((c) => c[0])).not.toContain(sha(1));
+  });
+
+  it("refuses DIRECT_MERGE_RECORDS together with HAND_OFF_RECORDS_TO_TRAIN, and maps the flag", () => {
+    const env = { CONTENT_REPO: "o/r", BROKER_FUNCTION_NAME: "b", AWS_REGION: "us-east-1" };
+    expect(() => configFromEnv({ ...env, DIRECT_MERGE_RECORDS: "true", HAND_OFF_RECORDS_TO_TRAIN: "true" })).toThrow(/exclusive/);
+    expect(configFromEnv({ ...env, HAND_OFF_RECORDS_TO_TRAIN: "true" }).handOffRecordsToTrain).toBe(true);
+    expect(configFromEnv(env).handOffRecordsToTrain).toBeUndefined();
+    expect(openPullsQuery(true, false, true)).toContain("changedFiles files(first: 5)");
+    expect(openPullsQuery(true, false)).not.toContain("files(");
+  });
+
+  it("directMergeRecords handles secondary RateLimitedError gracefully during scans without crashing", async () => {
+    const prs = [pr(1), pr(2), pr(3)];
+    const { mq, deps } = setup(prs, { directMergeRecords: true, pageSize: 10 });
+    let count = 0;
+    deps.github.mergePullRequest = async () => {
+      count++;
+      if (count === 2) throw new RateLimitedError(60_000, "secondary");
+      return "merged";
+    };
+    const r = await mq.run({ source: "aws.events", time: "2026-12-12T12:00:00Z" });
+    expect(r.merged).toEqual([1]);
+    expect(r.truncated).toBe(true);
   });
 });

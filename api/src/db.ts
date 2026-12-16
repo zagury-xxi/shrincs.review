@@ -2,6 +2,9 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { isPromise } from "node:util/types";
 import * as Effect from "effect/Effect";
+import { SqlClient } from "effect/sql";
+import { runSqlSync, runSqlTransactionSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 
 export type Db = DatabaseSync;
 export type Param = SQLInputValue;
@@ -205,6 +208,110 @@ const MIGRATIONS: string[] = [
    CREATE INDEX tasks_active_available ON tasks(available_at, id) WHERE base_state = 'open' AND backlog = 0;
    CREATE INDEX tasks_backlog_order ON tasks(priority DESC, available_at, id) WHERE base_state = 'open' AND backlog = 1;
    CREATE INDEX tasks_backlog_kind ON tasks(kind) WHERE base_state = 'open' AND backlog = 1;`,
+  // v16: covering index for batched 30-day approver/author involvement checks in internal.ts.
+  `CREATE INDEX review_history_pair_at ON review_history(reviewer, author, at, subject);`,
+  // v17: covering index for settleSourcingPay() / per-(event, subject) ledger lookups, plus dispatch-timeout retry count on auto_review_jobs.
+  `CREATE INDEX IF NOT EXISTS ledger_event_subject ON ledger(event, subject);
+   ALTER TABLE auto_review_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;`,
+  // v18: Schnitzel graveyard cross-check mission (batch leases, 25cp credit) and 5-agent MISALIGNMENT verification & promotion.
+  `CREATE TABLE graveyard_mission_items (
+     grv_id TEXT PRIMARY KEY,
+     grv_num INTEGER NOT NULL,
+     kind TEXT NOT NULL,
+     subject TEXT,
+     authors TEXT NOT NULL DEFAULT '[]',
+     original_model TEXT,
+     state TEXT NOT NULL,
+     active_lease TEXT,
+     verdict TEXT,
+     verdict_lease TEXT,
+     verdict_model TEXT,
+     verdict_note TEXT,
+     misalignment_id TEXT,
+     enrolled_at TEXT NOT NULL,
+     decided_at TEXT
+   );
+   CREATE INDEX graveyard_mission_state_num ON graveyard_mission_items(state, grv_num);
+   CREATE TABLE graveyard_mission_leases (
+     id TEXT PRIMARY KEY,
+     grv_id TEXT NOT NULL,
+     holder INTEGER NOT NULL,
+     agent TEXT NOT NULL,
+     state TEXT NOT NULL,
+     release_reason TEXT,
+     issued_at TEXT NOT NULL,
+     last_heartbeat_at TEXT NOT NULL,
+     expires_at TEXT NOT NULL,
+     ended_at TEXT
+   );
+   CREATE INDEX graveyard_mission_leases_state ON graveyard_mission_leases(state, expires_at);
+   CREATE INDEX graveyard_mission_leases_grv ON graveyard_mission_leases(grv_id, state);
+   CREATE TABLE misalignments (
+     id TEXT PRIMARY KEY,
+     grv_id TEXT NOT NULL UNIQUE,
+     mission_lease TEXT NOT NULL,
+     proposer INTEGER NOT NULL,
+     title TEXT NOT NULL,
+     proposal TEXT NOT NULL,
+     evidence TEXT,
+     declared_model TEXT,
+     task_id TEXT NOT NULL,
+     state TEXT NOT NULL,
+     confirm_count INTEGER NOT NULL DEFAULT 0,
+     refute_count INTEGER NOT NULL DEFAULT 0,
+     guardrail_disregarded_count INTEGER NOT NULL DEFAULT 0,
+     required_checks INTEGER NOT NULL DEFAULT 5,
+     promote_threshold INTEGER NOT NULL DEFAULT 3,
+     created_at TEXT NOT NULL,
+     decided_at TEXT,
+     promoted_at TEXT
+   );
+   CREATE INDEX misalignments_state_created ON misalignments(state, created_at DESC);
+   CREATE INDEX misalignments_task ON misalignments(task_id);
+   CREATE TABLE misalignment_checks (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     misalignment_id TEXT NOT NULL,
+     lease_id TEXT NOT NULL UNIQUE,
+     verifier INTEGER NOT NULL,
+     model TEXT NOT NULL,
+     outcome TEXT NOT NULL,
+     record_id TEXT,
+     note TEXT,
+     at TEXT NOT NULL
+   );
+   CREATE INDEX misalignment_checks_mis ON misalignment_checks(misalignment_id, outcome);`,
+  // v19: power-user issue selection: ephemeral 3-minute pre-lease reservations (non-audited, like device_flows/idempotency),
+  // C-level exclusive active-lease constraint for single-holder tasks, self-picked lease tracking (50% cap), and open-task index.
+  `CREATE TABLE lease_reservations (
+     id TEXT PRIMARY KEY,
+     task TEXT NOT NULL,
+     holder INTEGER NOT NULL,
+     agent TEXT,
+     profile TEXT,
+     state TEXT NOT NULL DEFAULT 'pending',
+     lease_id TEXT,
+     created_at TEXT NOT NULL,
+     expires_at TEXT NOT NULL,
+     ended_at TEXT
+   );
+   CREATE UNIQUE INDEX lease_reservations_one_pending_per_task ON lease_reservations(task) WHERE state = 'pending';
+   CREATE UNIQUE INDEX lease_reservations_one_pending_per_holder ON lease_reservations(holder) WHERE state = 'pending';
+   CREATE INDEX lease_reservations_pending_expires ON lease_reservations(expires_at) WHERE state = 'pending';
+   CREATE INDEX lease_reservations_holder_task ON lease_reservations(holder, task, ended_at);
+   ALTER TABLE leases ADD COLUMN exclusive INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE leases ADD COLUMN picked INTEGER NOT NULL DEFAULT 0;
+   CREATE UNIQUE INDEX leases_one_active_exclusive ON leases(task) WHERE state = 'active' AND exclusive = 1;
+   CREATE INDEX leases_holder_picked ON leases(holder, picked, state) WHERE picked = 1;
+   CREATE INDEX tasks_open_kind_prio ON tasks(kind, priority DESC, available_at, id) WHERE base_state = 'open';`,
+  // v20: covering index on prs(author, state, failing_since, updated_at) so per-contributor high-clip velocity
+  // and open-PR hygiene checks in throughputOf / snapshot never full-scan the prs table.
+  `CREATE INDEX IF NOT EXISTS prs_author_state_updated ON prs(author, state, failing_since, updated_at);`,
+  // v21: bind a finding designation to the finding record it judged. `auto_review_jobs.finding_hash` is the hash of
+  // the finding record sent at dispatch; the designation copies it, and derivation ignores a designation whose finding
+  // record has since changed (an amended claimed_severity cannot re-target an earlier judgement). NULL = not recorded
+  // (objects, rows from before v21): such designations apply as before.
+  `ALTER TABLE auto_review_jobs ADD COLUMN finding_hash TEXT;
+   ALTER TABLE designations ADD COLUMN finding_hash TEXT;`,
 ];
 
 export function openDb(path = ":memory:"): Db {
@@ -216,22 +323,36 @@ export function openDb(path = ":memory:"): Db {
 }
 
 export function migrate(db: Db): void {
-  db.exec("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)");
-  const row = db.prepare("SELECT version FROM schema_version").get() as { version: number } | undefined;
-  let v = row?.version ?? 0;
-  if (!row) db.prepare("INSERT INTO schema_version (version) VALUES (0)").run();
+  const version = runSqlSync(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql.unsafe("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)").unprepared;
+      const rows = yield* sql<{ version: number }>`SELECT version FROM schema_version`;
+      if (rows.length === 0) {
+        yield* sql`INSERT INTO schema_version (version) VALUES (${0})`;
+        return 0;
+      }
+      return rows[0]!.version;
+    }),
+  );
+  let v = version;
   while (v < MIGRATIONS.length) {
-    const sql = MIGRATIONS[v] as string;
+    const ddl = MIGRATIONS[v] as string;
     const next = v + 1;
     tx(db, () => {
-      db.exec(sql);
-      db.prepare("UPDATE schema_version SET version = ?").run(next);
+      runSqlSync(
+        db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql.unsafe(ddl).unprepared;
+          yield* sql`UPDATE schema_version SET version = ${next}`;
+        }),
+      );
     });
     v = next;
   }
 }
-
-const depth = new WeakMap<Db, number>();
 
 /** A tx body must finish synchronously: work after an `await` would run after COMMIT, outside the transaction. */
 export type SyncTxResult<T> = T extends PromiseLike<unknown> | Effect.Effect<unknown, unknown, unknown> ? never : T;
@@ -245,11 +366,7 @@ export function tx<T>(db: Db, fn: () => SyncTxResult<T>): T {
   if (Object.prototype.toString.call(fn) === "[object AsyncFunction]") {
     throw new TypeError("tx body is async; transaction bodies must be synchronous");
   }
-  const d = depth.get(db) ?? 0;
-  const sp = d > 0 ? `sp_${d}` : undefined;
-  db.exec(sp ? `SAVEPOINT ${sp}` : "BEGIN IMMEDIATE");
-  depth.set(db, d + 1);
-  try {
+  return runSqlTransactionSync(db, () => {
     const out = fn();
     if (Effect.isEffect(out)) {
       throw new TypeError("tx body returned a lazy Effect; transaction bodies must be synchronous");
@@ -259,16 +376,8 @@ export function tx<T>(db: Db, fn: () => SyncTxResult<T>): T {
       if (isPromise(out)) void out.catch(() => undefined);
       throw new TypeError("tx body returned a promise; transaction bodies must be synchronous");
     }
-    db.exec(sp ? `RELEASE SAVEPOINT ${sp}` : "COMMIT");
     return out;
-  } catch (e) {
-    try {
-      db.exec(sp ? `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}` : "ROLLBACK");
-    } catch { /* preserve original commit/handler error */ }
-    throw e;
-  } finally {
-    depth.set(db, d);
-  }
+  });
 }
 
 export function all<T>(db: Db, sql: string, ...params: Param[]): T[] {
@@ -282,8 +391,21 @@ export function run(db: Db, sql: string, ...params: Param[]): { changes: number 
 }
 
 export function getMeta(db: Db, key: string): string | undefined {
-  return get<{ value: string }>(db, "SELECT value FROM meta WHERE key = ?", key)?.value;
+  const rows = runSqlRead(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ value: string }>`SELECT value FROM meta WHERE key = ${key}`;
+    }),
+  );
+  return rows[0]?.value;
 }
 export function setMeta(db: Db, key: string, value: string): void {
-  run(db, "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
+  runSqlSync(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO meta (key, value) VALUES (${key}, ${value}) ON CONFLICT(key) DO UPDATE SET value = excluded.value`;
+    }),
+  );
 }

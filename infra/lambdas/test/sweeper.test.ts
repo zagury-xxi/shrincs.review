@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { bundle, emptyRepo, findingData, policy } from "../../../checker/test/fixtures.ts";
-import { Sweeper, diffLabels, makeHandler, protectedLabel } from "../sweeper/handler.ts";
+import { MAX_CHECK_RUN_PAGES, Sweeper, diffLabels, makeHandler, protectedLabel } from "../sweeper/handler.ts";
 import { REQUIRED_ENV, configFromEnv } from "../sweeper/main.ts";
 import type { SweepCheckRun, SweepDiscussion, SweepPull, SweeperDeps } from "../sweeper/ports.ts";
 import { Clock } from "./dispatcher-fakes.ts";
@@ -173,6 +173,66 @@ describe("sweeper", () => {
     expect(w.pulls[1]!.labels).toEqual([]);
   });
 
+  it("pages through every gate run on the head, counting each page as a call, and bounds the listing", async () => {
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    // 150 failing runs, newest first as GitHub lists them: the first page holds only the last hours' re-evaluations.
+    const runs = Array.from({ length: 150 }, (_, i) => ({ ...gate(1, "failure", i < 100 ? 0.1 : 8, now), id: 1000 - i }));
+    const { deps, w } = setup({ discussions: [], pulls: [pull(1, "p/first", ["hygiene:stale-warning"])] });
+    const pages: { page: number; per_page: number }[] = [];
+    deps.github.listCheckRunsForRef = async (_ref, q) => {
+      pages.push({ page: q.page, per_page: q.per_page });
+      return runs.slice((q.page - 1) * q.per_page, q.page * q.per_page);
+    };
+    const r = await new Sweeper(deps).run();
+    expect(pages).toEqual([{ page: 1, per_page: 100 }, { page: 2, per_page: 100 }]);
+    expect(r).toMatchObject({ calls: 8, closed: [{ pr: 1, reason: "stale" }] }); // discussions, pulls, 2 check pages, getPull, 2 label writes, close
+    expect(w.pulls[0]!.closed).toBe("stale");
+
+    // An endless listing stops after MAX_CHECK_RUN_PAGES and logs it; the age then counts from the oldest run read.
+    const endless = setup({ discussions: [], pulls: [pull(2, "p/second")] });
+    const logged: [string, Record<string, unknown> | undefined][] = [];
+    endless.deps.log = (m, d) => void logged.push([m, d]);
+    endless.deps.github.listCheckRunsForRef = async () => Array.from({ length: 100 }, () => ({ ...gate(2, "failure", 0.1, now) }));
+    const e = await new Sweeper(endless.deps).run();
+    expect(e.closed).toEqual([]);
+    expect(e.calls).toBe(2 + MAX_CHECK_RUN_PAGES + 2); // discussions, pulls, the bounded check pages, getPull, addLabels (kind)
+    expect(logged).toEqual([["sweeper.check_runs_truncated", { pr: 2, head_sha: sha(2), pages: MAX_CHECK_RUN_PAGES, runs: 100 * MAX_CHECK_RUN_PAGES }]]);
+  });
+
+  it("counts the age from the current failing streak, not from an earlier run that passed or only waited", async () => {
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    const waiting = { summary: "```\nstatus: failure\nreasons: approval-required\nerrors: 0\nflags: 0\n```" };
+    const at = (n: number, id: number, conclusion: string, daysAgo: number, output?: { summary: string }) => ({ ...gate(n, conclusion, daysAgo, now), id, ...(output ? { output } : {}) });
+    const { deps, w } = setup({
+      discussions: [],
+      pulls: [
+        // Passed 10 days ago, red for the last hour: new failing work, left alone.
+        pull(1, "p/first", [], { checks: [at(1, 10, "success", 10), at(1, 11, "failure", 1 / 24)] }),
+        // Passed 10 days ago, red for 4 days: warned, not closed.
+        pull(2, "p/second", [], { checks: [at(2, 20, "success", 10), at(2, 21, "failure", 4), at(2, 22, "failure", 1 / 24)] }),
+        // Waited on approvals for 10 days, red on its own for an hour: left alone.
+        pull(3, "p/third", [], { checks: [at(3, 30, "failure", 10, waiting), at(3, 31, "failure", 1 / 24)] }),
+        // Red 12 days ago, passed 9 days ago, red again for 5 days: only the current streak counts, warned.
+        pull(4, "p/fourth", [], { checks: [at(4, 40, "failure", 12), at(4, 41, "success", 9), at(4, 42, "failure", 5), at(4, 43, "failure", 0.5)] }),
+      ],
+    }, { pageSize: 10 });
+    const r = await new Sweeper(deps).run();
+    expect(r.closed).toEqual([]);
+    expect(r.warned).toEqual([2, 4]);
+    expect(w.pulls.map((p) => p.labels.map((l) => l.name).includes("hygiene:stale-warning"))).toEqual([false, true, false, true]);
+  });
+
+  it("never closes as stale on a truncated run listing, but still warns", async () => {
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    const { deps, w } = setup({ discussions: [], pulls: [pull(1, "p/first")] });
+    deps.log = () => {};
+    deps.github.listCheckRunsForRef = async (_ref, q) => Array.from({ length: 100 }, (_, i) => ({ ...gate(1, "failure", 9, now), id: 10_000 - (q.page - 1) * 100 - i }));
+    const r = await new Sweeper(deps).run();
+    expect(r.closed).toEqual([]);
+    expect(r.warned).toEqual([1]);
+    expect(w.pulls[0]!.closed).toBeUndefined();
+  });
+
   it("rechecks the deadline before closing and resumes from the same page", async () => {
     const now = Date.parse("2026-12-10T12:00:00Z");
     const { deps, w, state, calls } = setup({ discussions: [], pulls: [
@@ -196,6 +256,44 @@ describe("sweeper", () => {
   });
 
   it("main parses configuration", async () => {
-    expect(configFromEnv(Object.fromEntries(REQUIRED_ENV.map((k) => [k, "x"])))).toMatchObject({ staleWarnDays: 3, staleCloseDays: 7, checkpointKey: "sweeper/state.json" });
+    const req = Object.fromEntries(REQUIRED_ENV.map((k) => [k, "x"]));
+    expect(configFromEnv(req)).toMatchObject({ staleWarnDays: 3, staleCloseDays: 7, checkpointKey: "sweeper/state.json" });
+    expect(configFromEnv({ ...req, STALE_WARN_DAYS: "0.25", STALE_CLOSE_DAYS: "0.5", CONFLICT_CLOSE_DAYS: "0.25", RESWEEP_INTERVAL_MINUTES: "45" })).toMatchObject({
+      staleWarnDays: 0.25, staleCloseDays: 0.5, conflictCloseDays: 0.25, resweepIntervalMinutes: 45,
+    });
+  });
+
+  it("supports hourly PR re-sweeps within the same UTC day while exempting limit-open-prs, drafts and m/ PRs from close", async () => {
+    const start = Date.parse("2026-12-10T12:00:00Z");
+    const summary = (reasons: string) => ({ summary: "```\nstatus: failure\nreasons: " + reasons + "\nerrors: 1\nflags: 0\n```" });
+    const { deps, w, calls, clock } = setup({
+      discussions: [],
+      pulls: [
+        pull(1, "t/TASK-000001/3/FND-000001", [], { checks: [{ ...gate(1, "failure", 1, start), output: summary("limit-open-prs") }] }),
+        pull(2, "m/platform-change", [], { mergeable: false, checks: [{ ...gate(2, "failure", 1, start), output: summary("schema") }] }),
+        pull(3, "t/TASK-000002/4", [], { draft: true, mergeable: false, checks: [{ ...gate(3, "failure", 1, start), output: summary("schema") }] }),
+        pull(4, "t/TASK-000003/5", [], { checks: [{ ...gate(4, "failure", 1, start), output: summary("schema") }] }),
+      ],
+    }, { staleWarnDays: 0.25, staleCloseDays: 0.5, conflictCloseDays: 0.25, resweepIntervalMinutes: 45, pageSize: 10 });
+
+    const r1 = await new Sweeper(deps).run();
+    expect(r1.done).toBe(true);
+    expect(r1.closed).toEqual([{ pr: 4, reason: "stale" }]);
+    expect(w.pulls[0]!.closed).toBeUndefined();
+    expect(w.pulls[1]!.closed).toBeUndefined();
+    expect(w.pulls[2]!.closed).toBeUndefined();
+    expect(calls.loads).toBe(1);
+
+    // Within 45m cooldown: no-op.
+    clock.advance(20 * 60_000);
+    expect(await new Sweeper(deps).run()).toMatchObject({ done: true, calls: 0 });
+
+    // After 45m cooldown on the same UTC day: runs another PR pass without re-downloading Discussions.
+    w.pulls.push(pull(5, "t/TASK-000004/6", [], { checks: [{ ...gate(5, "failure", 1, start), output: summary("naming") }] }));
+    clock.advance(30 * 60_000);
+    const r2 = await new Sweeper(deps).run();
+    expect(r2.done).toBe(true);
+    expect(r2.closed).toEqual([{ pr: 5, reason: "stale" }]);
+    expect(calls.loads).toBe(1);
   });
 });

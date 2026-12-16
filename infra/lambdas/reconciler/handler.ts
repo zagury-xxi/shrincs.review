@@ -2,7 +2,8 @@
 //   1. redeliver webhook deliveries that never got a 2xx inside the lookback window, each guid at most once
 //      (checkpointed), bounded per run;
 //   2. when the Task API is reachable again, re-run `hygiene` on open PRs labelled `hygiene:lease-unverified` so
-//      the lease is verified and the PR linked (REQ-564).
+//      the lease is verified and the PR linked (REQ-564). At most `maxResyncPerRun` per run: the PRs never asked
+//      first, then the ones asked longest ago, each at most once per cooldown.
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -17,8 +18,11 @@ import { RedeliveryRefusedError, type HookDelivery, type ReconcilerCheckpoint, t
 export const UNVERIFIED_LABEL = "hygiene:lease-unverified";
 /** Maximum GitHub issues pages walked in a resync pass (matches broker's page clamp). */
 export const MAX_ISSUE_PAGES = 10;
-/** Default cooldown before re-triggering hygiene for the same lease-unverified PR (prevents starving later PRs). */
+/** Default cooldown before re-triggering hygiene for the same lease-unverified PR. */
 export const DEFAULT_RESYNC_COOLDOWN_MS = 30 * 60_000;
+/** Health-check attempts and delay before skipping a 15-minute resync pass. */
+export const HEALTHZ_ATTEMPTS = 3;
+export const HEALTHZ_RETRY_DELAY_MS = 2_000;
 /** GitHub statuses after which redelivering the same delivery again cannot succeed. */
 export const PERMANENT_REFUSAL = new Set([404, 410, 422]);
 
@@ -88,21 +92,23 @@ function resyncEvent(pr: number, now: Date): NormalizedEvent {
 }
 
 /** One run; throws ReconcilerRunError (after saving the checkpoint and doing the re-sync) when anything failed. */
-export async function reconcile(d: ReconcilerDeps): Promise<ReconcilerResult> {
-  const res = await reconcileOnce(d);
-  if (res.errors.length) throw new ReconcilerRunError(res);
-  return res;
+export function reconcile(d: ReconcilerDeps): Promise<ReconcilerResult> {
+  return Effect.runPromise(Effect.flatMap(reconcileRun(d), (res) =>
+    res.errors.length ? Effect.fail(new ReconcilerRunError(res)) : Effect.succeed(res)));
 }
 
+// Preserve the broker's refusal class and checkpoint error identity across the Promise boundary.
+const port = <A>(call: () => Promise<A>) => Effect.tryPromise({ try: call, catch: (e) => e });
+
 // Check new arrivals with a minute of overlap, then spend spare pages on the older backlog.
-async function scanDeliveries(d: ReconcilerDeps, cp: ReconcilerCheckpoint, now: Date, since: number) {
+const scanDeliveries = Effect.fnUntraced(function* (d: ReconcilerDeps, cp: ReconcilerCheckpoint, now: Date, since: number) {
   const boundary = cp.scanned_at ? Math.max(since, Date.parse(cp.scanned_at) - 60_000) : since;
   const all: HookDelivery[] = [];
   let remainingPages = d.config.maxPages;
   let cursor: string | undefined;
   let backfilling = false;
   while (remainingPages > 0) {
-    const r = await d.broker.listHookDeliveries({ remainingPages, ...(cursor ? { cursor } : {}) });
+    const r = yield* port(() => d.broker.listHookDeliveries({ remainingPages, ...(cursor ? { cursor } : {}) }));
     remainingPages -= r.pages ?? 1;
     all.push(...r.deliveries);
     const oldest = r.deliveries.at(-1);
@@ -116,7 +122,7 @@ async function scanDeliveries(d: ReconcilerDeps, cp: ReconcilerCheckpoint, now: 
       cursor = undefined;
       break;
     }
-    if (cursor === r.next_cursor) throw new Error("reconciler: delivery cursor did not advance");
+    if (cursor === r.next_cursor) return yield* Effect.fail(new Error("reconciler: delivery cursor did not advance"));
     cursor = r.next_cursor;
     if (!backfilling && oldest && Date.parse(oldest.delivered_at) < boundary) {
       cursor = cp.backfill_cursor;
@@ -130,10 +136,7 @@ async function scanDeliveries(d: ReconcilerDeps, cp: ReconcilerCheckpoint, now: 
   else delete cp.backfill_cursor;
   cp.scanned_at = now.toISOString();
   return { all, truncated: !!cursor };
-}
-
-// Preserve the broker's refusal class and checkpoint error identity across the Promise boundary.
-const port = <A>(call: () => Promise<A>) => Effect.tryPromise({ try: call, catch: (e) => e });
+});
 
 const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
   const now = d.now();
@@ -148,8 +151,9 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
   const resyncedMap = (cp.resynced ??= {});
   const since = now.getTime() - c.lookbackHours * 3_600_000;
   const redeliver = Effect.gen(function* () {
-    const listing = yield* Effect.result(port(async () => {
-      const { all, truncated } = await scanDeliveries(d, cp, now, since);
+    // A synchronous failure processing a page invalidates the scan just like a rejected broker call.
+    const listing = yield* Effect.exit(Effect.gen(function* () {
+      const { all, truncated } = yield* scanDeliveries(d, cp, now, since);
       res.deliveries_scanned = all.length;
       res.delivery_scan_truncated = res.truncated = truncated;
       if (res.truncated) warn("reconciler.deliveries-truncated", { fetched: all.length, max_pages: c.maxPages });
@@ -163,8 +167,9 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
         .filter(({ guid }) => !cp.redelivered[guid] && !recovered[guid])
         .map(({ id }) => byId.get(id)!);
     }));
-    if (Result.isFailure(listing)) {
-      const e = listing.failure;
+    if (Exit.isFailure(listing)) {
+      if (Cause.hasInterrupts(listing.cause)) return yield* listing;
+      const e = Cause.squash(listing.cause);
       // Restart the window rather than repeatedly requesting a stale cursor.
       delete cp.backfill_cursor;
       delete cp.scanned_at;
@@ -203,13 +208,25 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
       res.truncated = true;
       return;
     }
-    res.api_reachable = yield* port(() => d.taskApiReachable().catch(() => false));
+    let reachable = false;
+    for (let attempt = 1; attempt <= HEALTHZ_ATTEMPTS; attempt++) {
+      reachable = yield* port(() => d.taskApiReachable().catch(() => false));
+      if (reachable) break;
+      if (attempt < HEALTHZ_ATTEMPTS) {
+        yield* d.sleep ? port(() => d.sleep!(HEALTHZ_RETRY_DELAY_MS)) : Effect.sleep(HEALTHZ_RETRY_DELAY_MS);
+      }
+    }
+    res.api_reachable = reachable;
     if (res.api_reachable) {
       const maxIssuePages = c.maxIssuePages ?? MAX_ISSUE_PAGES;
       const cooldownMs = c.resyncCooldownMs ?? DEFAULT_RESYNC_COOLDOWN_MS;
       const seenPrs = new Set<number>();
+      // Read the whole bounded listing before choosing. Taking PRs in listing order let the first `maxResyncPerRun`
+      // come out of cooldown and fill the next run again, so PRs further down the listing never had a turn
+      // (issue 13252).
+      const eligible: { pr: number; prevAt: number }[] = [];
       const pages = yield* Effect.exit(Effect.gen(function* () {
-        for (let page = 1; page <= maxIssuePages && res.resynced.length < c.maxResyncPerRun; page++) {
+        for (let page = 1; page <= maxIssuePages; page++) {
           if (d.remainingMs && d.remainingMs() < 35_000) {
             res.truncated = true;
             break;
@@ -218,33 +235,38 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
           for (const i of items) {
             if (!i.pull_request || seenPrs.has(i.number)) continue;
             seenPrs.add(i.number);
-            const prevAt = Date.parse(resyncedMap[String(i.number)] ?? "");
-            if (cooldownMs > 0 && Number.isFinite(prevAt) && now.getTime() - prevAt < cooldownMs) continue;
-            if (res.resynced.length >= c.maxResyncPerRun || (d.remainingMs && d.remainingMs() < 10_000)) {
-              res.truncated = true;
-              break;
-            }
-            const invoked = yield* Effect.result(port(() => d.invokeHygiene(resyncEvent(i.number, now))));
-            if (Result.isSuccess(invoked)) {
-              resyncedMap[String(i.number)] = now.toISOString();
-              res.resynced.push(i.number);
-            } else {
-              const e = invoked.failure;
-              res.errors.push(`resync pr ${i.number}: ${msg(e)}`);
-              error("reconciler.resync-pr-failed", { pr: i.number, error: msg(e) });
-            }
+            const at = Date.parse(resyncedMap[String(i.number)] ?? "");
+            const prevAt = Number.isFinite(at) ? at : 0; // 0: never asked
+            if (cooldownMs > 0 && now.getTime() - prevAt < cooldownMs) continue;
+            eligible.push({ pr: i.number, prevAt });
           }
           if (items.length < c.pageSize) break;
-          if (page === maxIssuePages || res.resynced.length >= c.maxResyncPerRun) {
+          if (page === maxIssuePages) {
             res.truncated = true;
-            if (page === maxIssuePages) warn("reconciler.resync-pages-capped", { max_issue_pages: maxIssuePages });
-            break;
+            warn("reconciler.resync-pages-capped", { max_issue_pages: maxIssuePages });
           }
         }
       }));
-      // A malformed page also fails this pass, without losing earlier successful invocations.
+      if (Exit.isFailure(pages) && Cause.hasInterrupts(pages.cause)) return yield* pages;
+      // PRs never asked first, then the ones asked longest ago; the listing order breaks ties (the sort is stable).
+      eligible.sort((x, y) => x.prevAt - y.prevAt);
+      for (const { pr } of eligible) {
+        if (res.resynced.length >= c.maxResyncPerRun || (d.remainingMs && d.remainingMs() < 10_000)) {
+          res.truncated = true;
+          break;
+        }
+        const invoked = yield* Effect.result(port(() => d.invokeHygiene(resyncEvent(pr, now))));
+        if (Result.isSuccess(invoked)) {
+          resyncedMap[String(pr)] = now.toISOString();
+          res.resynced.push(pr);
+        } else {
+          const e = invoked.failure;
+          res.errors.push(`resync pr ${pr}: ${msg(e)}`);
+          error("reconciler.resync-pr-failed", { pr, error: msg(e) });
+        }
+      }
+      // A failed page fails this pass after the PRs listed before it had their turn.
       if (Exit.isFailure(pages)) {
-        if (Cause.hasInterrupts(pages.cause)) return yield* pages;
         const e = Cause.squash(pages.cause);
         res.errors.push(`resync: ${msg(e)}`);
         error("reconciler.resync-failed", { error: msg(e) });
@@ -252,7 +274,7 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
     }
   });
 
-  const saveCheckpoint = port(() => {
+  const saveCheckpoint = Effect.gen(function* () {
     cp.pending = (cp.pending ?? []).filter((row) => !cp.redelivered[row.guid] && Date.parse(row.delivered_at) >= since);
     res.pending_redeliveries = cp.pending.length;
     if (cp.recovered) {
@@ -263,7 +285,7 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
     for (const [g, at] of Object.entries(cp.redelivered)) if (Date.parse(at) < keep) delete cp.redelivered[g];
     for (const [prNum, at] of Object.entries(resyncedMap)) if (Date.parse(at) < keep) delete resyncedMap[prNum];
     cp.last_run = now.toISOString();
-    return d.checkpoint.putObject(JSON.stringify(cp));
+    yield* port(() => d.checkpoint.putObject(JSON.stringify(cp)));
   });
 
   // Settle every dispatched mutation before saving once. As with finally, a save failure takes precedence.

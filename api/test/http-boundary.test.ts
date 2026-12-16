@@ -1,8 +1,8 @@
-import { Effect, Layer } from "effect";
+import { Console, Effect, Layer } from "effect";
 import { Headers, HttpRouter } from "effect/http";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { readBody, requestPath, taskMiddleware } from "../src/http-boundary.ts";
-import { makeEnv } from "./helpers.ts";
+import { captureConsole, makeEnv } from "./helpers.ts";
 
 it("counts bytes across a split UTF-8 sequence without normalizing signed JSON", async () => {
   const text = ' { "z": "🌱", "a": 1 }\r\n';
@@ -18,7 +18,7 @@ it("counts bytes across a split UTF-8 sequence without normalizing signed JSON",
     });
     const init: RequestInit = { method: "POST", body, duplex: "half" };
     const request = new Request("http://localhost/internal", init);
-    return readBody({ request, headers: Headers.empty, requestId: "test", path: "/internal", query: new URLSearchParams() }, limit);
+    return readBody({ request, headers: Headers.empty, requestId: "test", path: "/internal", rawPathWithQuery: "/internal", query: new URLSearchParams() }, limit);
   };
   expect(await Effect.runPromise(read(bytes.length))).toBe(text);
   expect(await Effect.runPromise(Effect.flip(read(bytes.length - 1)))).toMatchObject({ httpStatus: 413 });
@@ -35,7 +35,7 @@ it("rejects oversized decoded JSON before starting a GitHub device flow", async 
 
 it("counts a replacement character emitted only when the decoder flushes", async () => {
   const request = new Request("http://localhost/internal", { method: "POST", body: Uint8Array.of(0xe2) });
-  const read = readBody({ request, headers: Headers.empty, requestId: "test", path: "/internal", query: new URLSearchParams() }, 2);
+  const read = readBody({ request, headers: Headers.empty, requestId: "test", path: "/internal", rawPathWithQuery: "/internal", query: new URLSearchParams() }, 2);
   expect(await Effect.runPromise(Effect.flip(read))).toMatchObject({ httpStatus: 413 });
 });
 
@@ -64,13 +64,14 @@ it("checks declared length before reporting an already-started shutdown", async 
 
 it("wraps unexpected typed failures in private JSON responses but leaves interrupts to Effect", async () => {
   const error = new Error("private storage detail");
-  const log = vi.spyOn(console, "error").mockImplementation(() => {});
-  onTestFinished(() => log.mockRestore());
+  const { console: sink, error: log } = captureConsole();
   const routes = Layer.merge(
     HttpRouter.add("GET", "/api/v1/me/fail", Effect.fail(error)),
     HttpRouter.add("GET", "/api/v1/me/interrupt", Effect.interrupt),
   ).pipe(Layer.provide(taskMiddleware(() => {})));
-  const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+  const { handler, dispose } = HttpRouter.toWebHandler(routes, {
+    disableLogger: true, middleware: Effect.provideService(Console.Console, sink),
+  });
   onTestFinished(dispose);
 
   const failed = await handler(new Request("http://localhost/api/v1/me/fail"));
@@ -79,12 +80,14 @@ it("wraps unexpected typed failures in private JSON responses but leaves interru
   expect(failed.headers.get("x-request-id")).toMatch(/^req_/);
   expect(failed.headers.get("x-content-type-options")).toBe("nosniff");
   expect(failed.headers.get("cache-control")).toBe("no-store");
-  expect(log).toHaveBeenCalledWith(error);
+  expect(log).toEqual([["http.unexpected_failure", {
+    requestId: failed.headers.get("x-request-id"), source: "failure", method: "GET", route: "/api/v1/me/fail", error: "Error",
+  }]]);
 
   const interrupted = await handler(new Request("http://localhost/api/v1/me/interrupt"));
   expect(interrupted.status).toBe(503);
   expect(await interrupted.text()).toBe("");
-  expect(log).toHaveBeenCalledTimes(1);
+  expect(log).toHaveLength(1);
 });
 
 it("quotes only bare percent signs that would synthesize an escape", () => {

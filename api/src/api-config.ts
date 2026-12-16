@@ -83,6 +83,8 @@ const reviewConfig = Effect.gen(function* () {
     AUTO_REVIEW: optional("AUTO_REVIEW"),
     AUTO_REVIEW_FUNCTION_NAME: optional("AUTO_REVIEW_FUNCTION_NAME"),
     AUTO_REVIEW_MODEL: optional("AUTO_REVIEW_MODEL"),
+    // The panel (comma-separated, cheapest first) wins over the older single AUTO_REVIEW_MODEL.
+    AUTO_REVIEW_MODELS: optional("AUTO_REVIEW_MODELS"),
   });
   if (!autoReviewEnabled(env)) return null;
   const max = yield* optionalNumber("AUTO_REVIEW_MAX_IN_FLIGHT", (n) => n >= 1 && n <= Number.MAX_SAFE_INTEGER);
@@ -133,7 +135,7 @@ export const loadApiConfig = Effect.gen(function* () {
         // A synced checkout becomes the next boot root. Check both files before publishing it.
         validateProject: (root: string) => readProject(root).pipe(Effect.andThen(readKeyring(root)), Effect.asVoid),
       },
-      minGapMs: Math.max(0, (yield* syncSeconds("CONTENT_SYNC_MIN_GAP_SECONDS")) ?? 300) * 1000,
+      minGapMs: Math.max(0, (yield* syncSeconds("CONTENT_SYNC_MIN_GAP_SECONDS")) ?? 120) * 1000,
       intervalSeconds: yield* syncSeconds("CONTENT_SYNC_INTERVAL_SECONDS"),
     } : undefined,
     autoReview: yield* reviewConfig,

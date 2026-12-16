@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { DEFAULT_RESYNC_COOLDOWN_MS, MAX_ISSUE_PAGES, ReconcilerRunError, failedDeliveries, parseCheckpoint, reconcile, reconcileOnce } from "../reconciler/handler.ts";
+import { DEFAULT_RESYNC_COOLDOWN_MS, HEALTHZ_ATTEMPTS, HEALTHZ_RETRY_DELAY_MS, MAX_ISSUE_PAGES, ReconcilerRunError, failedDeliveries, parseCheckpoint, reconcile, reconcileOnce } from "../reconciler/handler.ts";
 import { REQUIRED_ENV, configFromEnv } from "../reconciler/main.ts";
 import { RedeliveryRefusedError, type HookDelivery, type ReconcilerDeps } from "../reconciler/ports.ts";
 import { Clock } from "./dispatcher-fakes.ts";
@@ -28,6 +28,7 @@ function setup(deliveries: HookDelivery[], over: { reachable?: boolean; issues?:
     taskApiReachable: async () => over.reachable ?? false,
     invokeHygiene: async (ev) => void calls.hygiene.push(ev),
     now: clock.now,
+    sleep: async () => {},
     log: () => {},
   };
   return { deps, calls, clock, stored: () => stored };
@@ -283,7 +284,64 @@ describe("reconciler", () => {
     expect(r3.resynced).toEqual([1, 2]);
   });
 
-  it("main parses configuration with default maxResyncPerRun of 25", async () => {
-    expect(configFromEnv(Object.fromEntries(REQUIRED_ENV.map((k) => [k, "x"])))).toMatchObject({ lookbackHours: 24, maxResyncPerRun: 25, checkpointKey: "reconciler/checkpoint.json" });
+  it("gives every held PR a turn before any PR is asked a second time (issue 13252)", async () => {
+    // Five PRs stay labelled, the cap is two, and a run starts every 15 minutes: the reported case.
+    const issues = [1, 2, 3, 4, 5].map((number) => ({ number, pull_request: {} }));
+    const { deps, clock } = setup([], { reachable: true, issues });
+    deps.config.maxResyncPerRun = 2;
+    const lastAt = new Map<number, number>();
+    const batches: number[][] = [];
+    for (let run = 0; run < 8; run++) {
+      const r = await reconcile(deps);
+      expect(r.resynced.length).toBeLessThanOrEqual(2);
+      for (const pr of r.resynced) {
+        const prev = lastAt.get(pr);
+        if (prev !== undefined) expect(clock.now().getTime() - prev).toBeGreaterThanOrEqual(DEFAULT_RESYNC_COOLDOWN_MS);
+        lastAt.set(pr, clock.now().getTime());
+      }
+      batches.push(r.resynced);
+      clock.advance(15 * 60_000);
+    }
+    // PR 5 runs at minute 30, before PRs 1 and 2 run again; after that the PR asked longest ago goes first.
+    expect(batches.slice(0, 5)).toEqual([[1, 2], [3, 4], [5, 1], [2, 3], [4, 1]]);
+    expect(new Set(batches.slice(0, 3).flat())).toEqual(new Set([1, 2, 3, 4, 5]));
+  });
+
+  it("chooses across pages: a PR on a later page that was never asked goes before one asked earlier", async () => {
+    const { deps, clock } = setup([], { reachable: true, pageSize: 2 });
+    deps.config.maxResyncPerRun = 2;
+    const all = [1, 2, 3].map((number) => ({ number, pull_request: {} }));
+    deps.broker.listIssues = async ({ page }) => all.slice((page - 1) * 2, page * 2);
+    expect((await reconcile(deps)).resynced).toEqual([1, 2]);
+    clock.advance(DEFAULT_RESYNC_COOLDOWN_MS);
+    expect((await reconcile(deps)).resynced).toEqual([3, 1]);
+  });
+
+  it("main parses configuration with raised throughput defaults (maxResyncPerRun 150, maxRedeliveriesPerRun 200)", async () => {
+    const env = Object.fromEntries(REQUIRED_ENV.map((k) => [k, "x"]));
+    expect(configFromEnv(env)).toMatchObject({
+      lookbackHours: 24,
+      maxRedeliveriesPerRun: 200,
+      maxResyncPerRun: 150,
+      checkpointKey: "reconciler/checkpoint.json",
+    });
+    expect(configFromEnv({ ...env, MAX_RESYNC_PER_RUN: "25", MAX_REDELIVERIES_PER_RUN: "50" })).toMatchObject({
+      maxRedeliveriesPerRun: 50,
+      maxResyncPerRun: 25,
+    });
+  });
+
+  it("retries taskApiReachable up to 3 times with 2 s sleeps before skipping resync", async () => {
+    const issues = [{ number: 11, pull_request: {} }];
+    const sleeps: number[] = [];
+    let checks = 0;
+    const { deps } = setup([], { issues });
+    deps.sleep = async (ms) => void sleeps.push(ms);
+    deps.taskApiReachable = async () => ++checks === 3;
+    const r = await reconcile(deps);
+    expect(checks).toBe(HEALTHZ_ATTEMPTS);
+    expect(sleeps).toEqual([HEALTHZ_RETRY_DELAY_MS, HEALTHZ_RETRY_DELAY_MS]);
+    expect(r.api_reachable).toBe(true);
+    expect(r.resynced).toEqual([11]);
   });
 });

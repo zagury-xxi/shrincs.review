@@ -1,6 +1,7 @@
 // Cross-worktree SQLite cache + bounded async loader (validate-cache.ts):
 // verifies L1 stat hits, cross-worktree L2 hits, invalidation on file/policy/pin/symlink changes,
 // strict adapter errors, malformed finding child skipping, corrupt DB fail-open, and CI/env toggles.
+import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,8 +11,8 @@ import type { Issue } from "../src/issues.ts";
 import { loadRepo } from "../src/loader.ts";
 import { loadPolicy } from "../src/policy.ts";
 import { loadValidatedRepoAsync, resolveCacheDir } from "../src/validate-cache.ts";
-import { validateContent } from "../src/validate.ts";
-import { ROOT, conRec, findingData, pinRec, reviewRec, spcRec } from "./fixtures.ts";
+import { checkPriorWorkCitations, validateContent } from "../src/validate.ts";
+import { ROOT, bundle, common, conRec, emptyRepo, findingData, pinRec, rec, reviewRec, spcRec } from "./fixtures.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -127,7 +128,7 @@ describe("validate-cache", () => {
     const cacheDir = mkdtempSync(join(tmpdir(), "vcache-sym-"));
     dirs.push(cacheDir);
     const { root } = makeCheckout();
-    const target = join(cacheDir, "external-con.md");
+    const target = join(root, "tmp-sym-target.md");
     writeFileSync(target, `---\n${stringify(conRec("sym").data)}---\nClean.\n`);
     symlinkSync(target, join(root, "graph/concepts/CON-sym.md"));
 
@@ -160,5 +161,121 @@ describe("validate-cache", () => {
     writeFileSync(join(cacheDir, "cache.sqlite"), "not a sqlite database");
     const fallback = await runCached(root, cacheDir);
     expect(fallback.issues).toEqual(ref);
+  });
+
+  it("preserves mentionedPriorIds across warm L1 and L2 runs after body compaction", async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-prior-"));
+    dirs.push(cacheDir);
+    const { root, write } = makeCheckout();
+    // FND-000001 on SPC-root created 2026-12-10; FND-000002 on SPC-root created 2026-12-15 (0.3.7) citing FND-000001 only in prior_art/body.
+    write(
+      "findings/FND-000002/finding.md",
+      {
+        ...findingData("FND-000002"),
+        created: "2026-12-15",
+        updated: "2026-12-15",
+        agent: {
+          tool: "codex",
+          model: "gpt-6-sol",
+          autonomy: "assisted",
+          operator_reviewed: true,
+          protocol_version: "0.3.7",
+          guardrail_encountered: false,
+        },
+        prior_art: "Extends FND-000001 with an independent boundary check.",
+      },
+      "## What the text says\n\nText.\n\n## The issue\n\nIssue.\n\n## Does it matter\n\nMatters.\n\n## What would fix it\n\nFix.\n\n## Prior work\n\nBuilds on FND-000001.\n",
+    );
+
+    const ref = runReference(root);
+    expect(ref.filter((i) => i.rule === "prior-work.citation-required")).toEqual([]);
+
+    const cold = await runCached(root, cacheDir);
+    expect(cold.issues).toEqual(ref);
+
+    const warm = await runCached(root, cacheDir);
+    expect(warm.issues).toEqual(ref);
+    if (warm.stats) expect(warm.stats.misses).toBe(0);
+  });
+
+  it("handles same-day cross-prefix citations without bogus numeric seq comparison (#37540)", () => {
+    const ag037 = {
+      tool: "codex",
+      model: "gpt-6-sol",
+      autonomy: "supervised" as const,
+      operator_reviewed: true,
+      protocol_version: "0.3.7",
+      guardrail_encountered: false,
+    };
+    const olderFnd = bundle(findingData("FND-000001", { created: "2026-12-14", updated: "2026-12-14", targets: ["SPC-root"], lease: "LSE-000001" }));
+    const sameDayFnd = bundle(findingData("FND-000900", { created: "2026-12-15", updated: "2026-12-15", targets: ["SPC-root"], lease: "LSE-000002", agent: ag037, prior_art: "Extends FND-000001." }));
+    // GRV-000010 (lower numeric seq than FND-000900) citing same-day FND-000900 must satisfy prior-work citation.
+    const sameDayGrvCiting = rec("graveyard/GRV-000010.md", {
+      ...common("GRV-000010", "graveyard"),
+      created: "2026-12-15",
+      updated: "2026-12-15",
+      agent: ag037,
+      kind: "null-result" as const,
+      subject: "SPC-root",
+      reason_code: "claim-survived" as const,
+      what_was_tried: "Checked boundary.",
+      where_it_broke: "Held.",
+      lease: "LSE-000003",
+      links: [{ type: "about" as const, target: "SPC-root" }, { type: "cites" as const, target: "FND-000900" }],
+    });
+    const repo1 = emptyRepo({ findings: [olderFnd, sameDayFnd], graveyard: [sameDayGrvCiting as never] });
+    expect(checkPriorWorkCitations(repo1).filter((i) => i.path === "graveyard/GRV-000010.md")).toEqual([]);
+
+    // Same-day cross-prefix with no older-day records must NOT trigger prior-work.citation-required via raw seq < comparison.
+    const sameDayGrvHigherSeq = rec("graveyard/GRV-000900.md", {
+      ...common("GRV-000900", "graveyard"),
+      created: "2026-12-15",
+      updated: "2026-12-15",
+      agent: ag037,
+      kind: "null-result" as const,
+      subject: "SPC-root",
+      reason_code: "claim-survived" as const,
+      what_was_tried: "Checked boundary.",
+      where_it_broke: "Held.",
+      lease: "LSE-000004",
+      links: [{ type: "about" as const, target: "SPC-root" }],
+    });
+    const sameDayFndLowerSeq = bundle(findingData("FND-000010", { created: "2026-12-15", updated: "2026-12-15", targets: ["SPC-root"], lease: "LSE-000005", agent: ag037 }));
+    const repo2 = emptyRepo({ findings: [sameDayFndLowerSeq], graveyard: [sameDayGrvHigherSeq as never] });
+    expect(checkPriorWorkCitations(repo2)).toEqual([]);
+
+    // Same-day same-prefix earlier seq still emits a flag (not error).
+    const sameDayFndLaterSeq = bundle(findingData("FND-000020", { created: "2026-12-15", updated: "2026-12-15", targets: ["SPC-root"], lease: "LSE-000006", agent: ag037 }));
+    const repo3 = emptyRepo({ findings: [sameDayFndLowerSeq, sameDayFndLaterSeq] });
+    const samePrefixIssues = checkPriorWorkCitations(repo3).filter((i) => i.path === "findings/FND-000020/finding.md");
+    expect(samePrefixIssues).toHaveLength(1);
+    expect(samePrefixIssues[0]?.level).toBe("flag");
+  });
+
+  it("reads the clock once per run, so L1 written_ns and L2 last_used_s name the same instant", () => {
+    // bun:sqlite exists only under Bun, so the cached run happens in a Bun child whose clock jumps 1 s per read.
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-db-"));
+    dirs.push(cacheDir);
+    const { root } = makeCheckout();
+    const script = `
+      let t = 1_700_000_000_500;
+      Date.now = () => (t += 1000);
+      const { loadPolicy } = await import(${JSON.stringify(join(ROOT, "checker/src/policy.ts"))});
+      const { loadValidatedRepoAsync } = await import(${JSON.stringify(join(ROOT, "checker/src/validate-cache.ts"))});
+      const { Database } = await import("bun:sqlite");
+      const [root, dir] = process.argv.slice(-2);
+      const res = await loadValidatedRepoAsync(root, loadPolicy(root), [], { env: { SHRINCS_VALIDATE_CACHE_DIR: dir } });
+      const db = new Database(dir + "/cache.sqlite", { readonly: true });
+      const written = db.query("SELECT DISTINCT written_ns AS v FROM l1_stat").all().map((r) => Math.floor(Number(BigInt(r.v) / 1_000_000_000n)));
+      const used = db.query("SELECT DISTINCT last_used_s AS v FROM l2_record").all().map((r) => r.v);
+      console.log(JSON.stringify({ stats: res.cacheStats, written, used }));
+    `;
+    const r = spawnSync("bun", ["-e", script, root, cacheDir], { encoding: "utf8" });
+    expect(r.error, "bun must be on PATH for this test").toBeUndefined();
+    expect(r.stderr).toBe("");
+    const out = JSON.parse(r.stdout) as { stats?: { misses: number }; written: number[]; used: number[] };
+    expect(out.stats?.misses).toBeGreaterThan(0);
+    expect(out.written).toHaveLength(1);
+    expect(out.used).toEqual(out.written);
   });
 });

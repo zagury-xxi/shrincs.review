@@ -2,6 +2,8 @@
 import {
   activity, findings, graveyard, nodeIndex, outcomes, policy, protocol, repo, sha256, snapshotTime, tasks, allPeopleIds, personInfo,
 } from "./data.ts";
+import { STRATA, digestShards, knowledgeAtlas, topicFingerprint } from "./atlas.ts";
+import { isPrimaryShard, isSampledBuild, sampleNodeEntries } from "./route-partition.ts";
 
 export interface ExportFile {
   name: string;
@@ -21,12 +23,12 @@ function file(name: string, description: string, data: unknown[]): ExportFile {
 
 const strip = <T extends { body?: string }>(x: T) => x;
 
-export const exportFiles: ExportFile[] = [
+export const exportFiles: ExportFile[] = !isPrimaryShard() ? [] : [
   file("findings", "Every finding record with its reviews, decisions, withdrawal and evidence list, plus the derived outcome.",
     repo.findings.map((b) => ({ finding: strip(b.finding), reviews: b.reviews, decisions: b.decisions, withdrawal: b.withdrawal ?? null, evidence: b.evidence, outcome: outcomes.get(b.finding.data.id) ?? null }))),
-  file("findings-index", "Index rows shown on /findings, including intake items from open pull requests.",
+  file("findings-index", "Index rows shown on /findings, including intake records without a merged finding.",
     findings.map((f) => ({ id: f.id, title: f.title, finding_type: f.finding_type, state: f.state, claimed: f.claimed, verified: f.verified, targets: f.targets, authors: f.authors, source: f.source }))),
-  file("nodes", "Every graph node, task, pin, review, decision, lead and graveyard file (front matter and body).", [...nodeIndex.values()].map((n) => ({ id: n.id, type: n.type, path: n.path, data: n.data, body: n.body }))),
+  file("nodes", "All indexed records, including graph nodes, tasks, pins, findings, reviews, coverage notes, decisions, leads and graveyard files (front matter and body).", (isSampledBuild ? sampleNodeEntries([...nodeIndex.values()]) : [...nodeIndex.values()]).map((n) => ({ id: n.id, type: n.type, path: n.path, data: n.data, body: n.body }))),
   file("tasks", "Task board rows: definitions joined with live slot state.", tasks.map(({ data: _d, ...t }) => t)),
   file("pins", "Baseline pin files.", repo.pins),
   file("graveyard", "Derived and submitted graveyard entries.", graveyard),
@@ -35,6 +37,20 @@ export const exportFiles: ExportFile[] = [
   file("activity", "Activity feed items.", activity),
   file("policy-versions", "Versions of every policy file used for this build.", Object.entries(policy).map(([k, v]) => ({ policy: k, version: (v as { version?: string }).version ?? null }))),
   file("protocol", "Protocol versions mirrored on this site.", protocol.versions.map((v) => ({ version: v.version, sha256: v.sha256 }))),
+  file("web-atlas", "4-stratum Distributed Knowledge Web overview with segregated counts and content-addressed topic pointers.",
+    STRATA.map((s) => {
+      const st = knowledgeAtlas.strata[s];
+      return {
+        ...st,
+        topics: st.topic_ids.map((id) => {
+          const t = knowledgeAtlas.topics.get(id)!;
+          return { id: t.id, slug: t.slug, title: t.title, risk_score: t.risk_score, invariant_score: t.invariant_score, freshness: t.freshness, sha256: topicFingerprint(t) };
+        }),
+      };
+    })),
+  file("web-topics", "Synthesized Knowledge Web topics across all 4 strata: Breaks, Holds, Amnesty-Upgraded graveyard items, and Open Frontier.",
+    [...knowledgeAtlas.topics.values()].map((t) => ({ ...t, sha256: topicFingerprint(t) }))),
+  file("web-shards", "Deterministic conflict-free Map digest shards and their live Merkle input roots.", digestShards),
 ];
 
 export const manifestBody = `${JSON.stringify({

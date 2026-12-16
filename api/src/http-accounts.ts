@@ -37,11 +37,11 @@ const Account = Schema.Struct({
   tier_inputs: Schema.JsonObject,
   probation: Schema.Boolean,
   limits: Schema.Struct({
-    leases: Schema.Number, open_prs: Schema.Number, submissions_per_day: Schema.NullOr(Schema.Number),
+    leases: Schema.Number, max_picked_leases: Schema.Number, open_prs: Schema.Number, submissions_per_day: Schema.NullOr(Schema.Number),
     lease_penalty: Schema.Boolean,
     throughput: Schema.Struct({
       profile: Schema.NullOr(Schema.Struct({
-        name: Schema.String, expires: Schema.String, source: Schema.Literals(["governance", "control"]),
+        name: Schema.String, expires: Schema.String, source: Schema.Literals(["governance", "control", "earned"]),
       })),
       limits: Schema.Record(Schema.Literals(THROUGHPUT_KEYS), Schema.NullOr(Schema.Number)),
     }),
@@ -54,6 +54,7 @@ const Account = Schema.Struct({
   maintainer: Schema.Boolean,
   exception: Schema.NullOr(Schema.Struct({ tier, issue: Schema.Int, expires: Schema.String })),
   capability: Schema.JsonObject,
+  eligible_tracks: Schema.Array(Schema.String),
   implementer: Schema.NullOr(Schema.Struct({
     scope, source: Schema.Literals(["roster", "accepted"]), since: Schema.String,
     expires: Schema.NullOr(Schema.String), affiliation: Schema.NullOr(Schema.String),
@@ -109,8 +110,8 @@ export const api = HttpApi.make("AccountsApi").add(
 );
 
 // HttpApi's default text encoder adds Content-Length; the original Web responses omit it, including on HEAD.
-function accountJson(body: unknown, status = 200) {
-  return HttpServerResponse.raw(JSON.stringify(body), { status, contentType: "application/json" });
+function accountJson(body: unknown, status = 200, headers?: Record<string, string>) {
+  return HttpServerResponse.raw(JSON.stringify(body), { status, contentType: "application/json", ...(headers ? { headers } : {}) });
 }
 
 const encodeUnauthenticated = Schema.encodeUnknownEffect(Unauthenticated);
@@ -129,10 +130,12 @@ export const layer = (ctx: Ctx, requireAuth: (c: TaskRequest) => Auth) =>
         });
         return accountJson(yield* encode(yield* operation));
       }).pipe(
-        Effect.catchIf((e) => e instanceof ApiError, (e) =>
-          e.category === "unauthenticated" && e.httpStatus === 401 && e.retryAfter === undefined
+        Effect.catchIf((e) => e instanceof ApiError, (e) => {
+          const hdrs = e.retryAfter !== undefined ? { "Retry-After": String(e.retryAfter) } : undefined;
+          return e.category === "unauthenticated" && e.httpStatus === 401 && e.retryAfter === undefined
             ? Effect.map(encodeUnauthenticated(e.toJSON()), (body) => accountJson(body, e.httpStatus))
-            : Effect.die(e)),
+            : Effect.succeed(accountJson(e.toJSON(), e.httpStatus, hdrs));
+        }),
         Effect.orDie,
       );
       return () => response;
@@ -145,4 +148,4 @@ export const layer = (ctx: Ctx, requireAuth: (c: TaskRequest) => Auth) =>
       sessions,
       sessionsAlias: sessions,
     });
-  })).pipe(Layer.provide(taskReadLayer(ctx)), Layer.provide(sqliteReadLayer(ctx.db)));
+  })).pipe(Layer.provide(taskReadLayer(ctx)), Layer.provide((ctx.sqliteReadLayer ?? sqliteReadLayer)(ctx.db)));

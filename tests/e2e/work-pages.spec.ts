@@ -260,6 +260,24 @@ test("question, lead and node pages state type, state and credit in the header f
   await expect(page.locator("dl[data-record-fields] dd a[href='/leads/LEAD-000001/']")).toHaveCount(0);
 });
 
+test("pinned references retain symbols and line ranges together or separately", async ({ page }) => {
+  for (const [id, location] of [
+    ["COD-bip-impl-sign", "fixture_sign_symbol · 20-32"],
+    ["IMP-bip-impl", "fixture_sign_symbol"],
+    ["SPC-state-management", "2874-2900"],
+  ] as const) {
+    await page.goto(`/node/${id}/`);
+    const row = page.locator("table[data-pins] tbody tr");
+    await expect(row).toHaveCount(1);
+    await expect(row.locator("td").nth(2)).toHaveText(location);
+  }
+
+  await page.goto("/node/TASK-000002/");
+  const pinOnly = page.locator("table[data-pins] tbody tr").filter({ hasText: "PIN-R0-bip-impl" });
+  await expect(pinOnly.locator("td").nth(1)).toHaveText("none");
+  await expect(pinOnly.locator("td").nth(2)).toHaveText("none");
+});
+
 test("the facts of a record are labelled rows: dates as time elements, empty lists in words", async ({ page }) => {
   await page.goto("/node/TASK-000001/");
   const facts = page.locator("dl[data-facts]");
@@ -402,6 +420,24 @@ test("timestamps are time elements in the site's one format; no raw ISO text", a
   expect(await count(page, "[data-rows] .row-date time")).toBe(await count(page, "[data-rows] > li"));
   await page.goto("/graveyard/");
   expect(await count(page, "[data-entry] .entry-meta time")).toBe(await count(page, "[data-entry]"));
+});
+
+test("profiles link both open and closed API questions and captured questions", async ({ page }) => {
+  for (const [login, question] of [["bob-fixture", "ASK-000001"], ["carol-fixture", "ASK-000002"]] as const) {
+    await page.goto(`/people/${login}/`);
+    const link = page.locator("[data-asked-swarm] a[href^='/questions/#']");
+    await expect(link).toHaveText(question);
+    await expect(link).toHaveAttribute("href", `/questions/#${question}`);
+    await link.click();
+    await expect(page.locator(`[data-asked-question="${question}"] a[href="/people/${login}/"]`)).toHaveCount(1);
+  }
+
+  await page.goto("/people/frank-fixture/");
+  const captured = page.locator("[data-questions-asked] a");
+  await expect(captured).toHaveText(["QST-000001", "QST-000002"]);
+  await expect(captured.first()).toHaveAttribute("href", "/questions/QST-000001/");
+  await captured.first().click();
+  await expect(page.locator("main a[href='/people/frank-fixture/']").first()).toBeVisible();
 });
 
 test("counts use the right plural", async ({ page }) => {

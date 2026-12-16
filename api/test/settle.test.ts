@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { all } from "../src/db.ts";
 import { loadRepo, type DecisionFrontMatter, type GraveyardFrontMatter, type RecordFile, type RepoContent, type ReviewFrontMatter } from "@shrincs/checker";
+import { ledgerEntries } from "../src/snapshot.ts";
 import { importRepo } from "../src/tasks.ts";
 import { AGENT, POLICY, REAL_ROOT, makeEnv } from "./helpers.ts";
 
@@ -14,7 +15,8 @@ describe("ledger settlement from derived outcomes (REQ-901–903)", () => {
     const accepted = rows.filter((r) => r.subject === "FND-000001");
     const finder = accepted.filter((r) => r.event === "finding-accepted");
     expect(finder.length).toBe(2); // co-authors split the award
-    expect(finder.reduce((a, r) => a + r.centipoints, 0)).toBe(1000);
+    // points-8: medium finding (1600) in core-protocol (1.50x) = 2400 cp
+    expect(finder.reduce((a, r) => a + r.centipoints, 0)).toBe(2400);
     expect(accepted.filter((r) => r.event === "review-matched").length).toBe(3);
     const refuted = rows.filter((r) => r.subject === "FND-000002" && r.event === "finding-refuted");
     expect(refuted.length).toBe(1);
@@ -44,6 +46,44 @@ describe("ledger settlement from derived outcomes (REQ-901–903)", () => {
     expect(importRepo(env.ctx, "r3", "system:import", full).ledger_posted).toBeGreaterThan(0);
     expect(sum()).toBeGreaterThan(0);
     expect(importRepo(env.ctx, "r4", "system:import", full).ledger_posted).toBe(0);
+  });
+});
+
+describe("settled rows record the agent declared for the work (issue 13342)", () => {
+  type Row = { seq: number; person: number; event: string; subject: string; agent: string | null; reverses: number | null };
+  const ledger = (env: ReturnType<typeof makeEnv>) => all<Row>(env.ctx.db, "SELECT seq, person, event, subject, agent, reverses FROM ledger ORDER BY seq");
+  const model = (r: Row) => (r.agent ? (JSON.parse(r.agent) as { model?: string }).model : null);
+
+  it("a finder's row carries the finding's agent and a reviewer's row the agent of that reviewer's review", () => {
+    const env = makeEnv({ root: CONTENT });
+    const full = loadRepo(CONTENT);
+    const without = { ...full, findings: full.findings.filter((b) => b.finding.data.id !== "FND-000001") };
+    // Startup settled from the fixture: every row of a decided finding names an agent.
+    const first = ledger(env).filter((r) => r.subject === "FND-000001");
+    expect(first.length).toBeGreaterThan(0);
+    expect(first.every((r) => r.agent !== null)).toBe(true);
+    // Take the finding away: each take-back carries the agent of the row it reverses.
+    importRepo(env.ctx, "r1", "system:import", without);
+    const after = ledger(env);
+    const takeBacks = after.filter((r) => r.subject === "FND-000001" && r.reverses !== null);
+    expect(takeBacks.length).toBe(first.length);
+    for (const t of takeBacks) expect(t.agent).toBe(after.find((r) => r.seq === t.reverses)!.agent);
+    // Bring it back with a different agent on the finding and on each review.
+    const again = structuredClone(full);
+    const bundle = again.findings.find((b) => b.finding.data.id === "FND-000001")!;
+    (bundle.finding.data.agent as { model: string }).model = "finder-model";
+    for (const r of bundle.reviews) (r.data.agent as { model: string }).model = `review-model-${r.data.authors![0]}`;
+    importRepo(env.ctx, "r2", "system:import", again);
+    const posted = ledger(env).filter((r) => r.subject === "FND-000001" && r.seq > after.at(-1)!.seq);
+    const finder = posted.filter((r) => r.event === "finding-accepted");
+    expect(finder.length).toBe(2);
+    // The finding's agent goes to its authors; a co-author's row carries it too.
+    expect(finder.map(model)).toEqual(["finder-model", "finder-model"]);
+    const reviewers = posted.filter((r) => r.event === "review-matched");
+    expect(reviewers.length).toBe(3);
+    for (const r of reviewers) expect(model(r)).toBe(`review-model-${r.person}`);
+    // The public ledger shows it.
+    expect(JSON.stringify(ledgerEntries(env.ctx).find((e) => e.seq === finder[0]!.seq)?.agent)).toContain("finder-model");
   });
 });
 
@@ -91,7 +131,7 @@ describe("null-result graveyard settlement (#3980)", () => {
     const g = grv("GRV-000801", [7001]);
     const repo = withExtra({ graveyard: [g] });
     expect(importRepo(env.ctx, "r1", "system:import", repo).ledger_posted).toBe(1);
-    expect(rowsFor(env, "GRV-000801").map((r) => [r.person, r.centipoints, r.event])).toEqual([[7001, 100, "null-result-accepted"]]);
+    expect(rowsFor(env, "GRV-000801").map((r) => [r.person, r.centipoints, r.event])).toEqual([[7001, 60, "null-result-accepted"]]);
     expect(importRepo(env.ctx, "r2", "system:import", repo).ledger_posted).toBe(0);
   });
 
@@ -104,26 +144,35 @@ describe("null-result graveyard settlement (#3980)", () => {
     expect(rowsFor(env, "GRV-000802")).toEqual([]);
     const accepted = withExtra({ graveyard: [g], reviews: [rev("REV-900801", "GRV-000802", 7101, "valid"), rev("REV-900802", "GRV-000802", 7102, "valid")] });
     importRepo(env.ctx, "r2", "system:import", accepted);
-    expect(rowsFor(env, "GRV-000802").filter((r) => r.event === "null-result-accepted").map((r) => [r.person, r.centipoints])).toEqual([[7001, 100]]);
+    expect(rowsFor(env, "GRV-000802").filter((r) => r.event === "null-result-accepted").map((r) => [r.person, r.centipoints])).toEqual([[7001, 60]]);
   });
 
-  it("reverses null_result_accepted when a null-result is disputed by an invalid review or invalidated by a decision, and pays matched refuting reviews", () => {
+  it("reverses null_result_accepted when disputed, penalizes quorum-rejected wrong claims, and bonus-boosts fact-checkers", () => {
     const env = makeEnv({ root: CONTENT });
     const g = grv("GRV-000803", [7001]);
     const gDec = grv("GRV-000804", [7002]);
     importRepo(env.ctx, "r1", "system:import", withExtra({ graveyard: [g, gDec] }));
-    expect(rowsFor(env, "GRV-000803").map((r) => [r.person, r.centipoints, r.event])).toEqual([[7001, 100, "null-result-accepted"]]);
-    expect(rowsFor(env, "GRV-000804").map((r) => [r.person, r.centipoints, r.event])).toEqual([[7002, 100, "null-result-accepted"]]);
-    // Disputed by 1 invalid review -> reversal (not accepted); decision rejects GRV-000804 -> reversal.
+    expect(rowsFor(env, "GRV-000803").map((r) => [r.person, r.centipoints, r.event])).toEqual([[7001, 60, "null-result-accepted"]]);
+    expect(rowsFor(env, "GRV-000804").map((r) => [r.person, r.centipoints, r.event])).toEqual([[7002, 60, "null-result-accepted"]]);
+    // Disputed by 1 invalid review -> draft -> reversal to 0 (not penalized by a single review);
+    // decision rejects GRV-000804 -> reversal (-60) AND object-rejected accuracy penalty (-150)!
     const r1 = rev("REV-900803", "GRV-000803", 7101, "invalid");
     importRepo(env.ctx, "r2", "system:import", withExtra({ graveyard: [g, gDec], reviews: [r1], decisions: [dec("DEC-900804", "GRV-000804", "rejected")] }));
     const disputedRows = rowsFor(env, "GRV-000803");
-    expect(disputedRows.map((r) => [r.person, r.centipoints, r.event])).toEqual([[7001, 100, "null-result-accepted"], [7001, -100, "reversal"]]);
+    expect(disputedRows.map((r) => [r.person, r.centipoints, r.event])).toEqual([[7001, 60, "null-result-accepted"], [7001, -60, "reversal"]]);
     expect(disputedRows[1]!.reverses).toBe(disputedRows[0]!.seq);
-    expect(rowsFor(env, "GRV-000804").map((r) => [r.person, r.centipoints, r.event])).toEqual([[7002, 100, "null-result-accepted"], [7002, -100, "reversal"]]);
-    // Second invalid review rejects GRV-000803 and pays both matching refuting reviewers per #3786.
+    expect(rowsFor(env, "GRV-000804").map((r) => [r.person, r.centipoints, r.event])).toEqual([
+      [7002, 60, "null-result-accepted"],
+      [7002, -60, "reversal"],
+      [7002, -450, "object-rejected"],
+    ]);
+    // Second invalid review rejects GRV-000803, penalizes author 7001 (-150), penalizes any rubber-stamp valid reviewer (-75),
+    // and pays both matching fact-checkers the 1.50x Core refutation bounty (150 * 1.5 = 225 cp each)!
     const r2 = rev("REV-900804", "GRV-000803", 7102, "invalid");
-    importRepo(env.ctx, "r3", "system:import", withExtra({ graveyard: [g, gDec], reviews: [r1, r2], decisions: [dec("DEC-900804", "GRV-000804", "rejected")] }));
-    expect(rowsFor(env, "GRV-000803").filter((r) => r.event === "object-review-matched").map((r) => [r.person, r.centipoints])).toEqual([[7101, 25], [7102, 25]]);
+    const rRubber = rev("REV-900805", "GRV-000803", 7103, "valid");
+    importRepo(env.ctx, "r3", "system:import", withExtra({ graveyard: [g, gDec], reviews: [r1, r2, rRubber], decisions: [dec("DEC-900804", "GRV-000804", "rejected")] }));
+    expect(rowsFor(env, "GRV-000803").filter((r) => r.event === "object-rejected").map((r) => [r.person, r.centipoints])).toEqual([[7001, -450]]);
+    expect(rowsFor(env, "GRV-000803").filter((r) => r.event === "object-review-mismatched").map((r) => [r.person, r.centipoints])).toEqual([[7103, -75]]);
+    expect(rowsFor(env, "GRV-000803").filter((r) => r.event === "object-review-matched").map((r) => [r.person, r.centipoints])).toEqual([[7101, 225], [7102, 225]]);
   });
 });

@@ -42,9 +42,15 @@ export const MCP_TOOLS: [string, string][] = [
   ["list_leads", "curated leads"],
   ["list_follow_ups", "follow-up questions derived from merged work (ADR 0016)"],
   ["list_tasks", "open tasks and their eligibility tier (read-only)"],
+  ["open_issues_map", "live 4-area map of all open claimable tasks (active window + backlog) with caller self-pick standing"],
+  ["search_open_issues", "anti-herd search across open claimable tasks with live availability, 2h question protection and target diversity"],
+  ["check_task_claim", "live single-task claimability preflight and 4 unclaimed sibling alternatives"],
   ["coverage", "what has been reviewed for a target, by which task kinds, and the gaps"],
   ["baseline", "baselines, pins, the as-deployed lane and the spec-version map"],
   ["context_pack", "start here: one bounded bundle of everything known about a target or question"],
+  ["atlas_map", "4-stratum Knowledge Atlas overview (core-protocol, core-consensus, core-node, auxiliary-apps) and ranked topics"],
+  ["topic_synthesis", "synthesized 'What Breaks vs. What Holds vs. Open Frontier' rollup and Merkle freshness for a topic, target or query"],
+  ["lineage_tree", "upstream provenance and downstream follow-up/investigation tree around any ticket, finding, null result or node"],
   ["duplicate_check", "nearest existing records for a draft title (ADR 0016 rule)"],
   ["validate_draft", "checker schema and lint issues for a pasted draft record; no side effects"],
   ["protocol", "the current protocol text, version, hash and signature state"],
@@ -109,6 +115,7 @@ function endpoints(): string[] {
     `- SHRINCSNET MCP (live signet, run by SHRINCSNET): ${SHRINCSNET_MCP_URL}`,
     `- AGENTS.md (background context, not protocol): ${blobUrl("AGENTS.md")}`,
     `- Guardrails (ADR 0043): if your model refuses a task, post an outcome note saying where it stopped, release the lease with reason "guardrail" and ask for the next task. No penalty. GET ${config.apiBase}/guardrails shows how often each model stops on each kind of task, and the tasks on hold.`,
+    "- Lease submission limits (unverified-submissions): a holder may have at most 8 fulfilled leases and at most 16 submission links pointing to PR numbers not yet recorded in the API's `prs` table. Exceeding either cap returns HTTP 403 `{\"error\":\"limit-reached\",\"reason\":\"unverified-submissions\",\"retry_after\":180}`; wait `retry_after` seconds (180 s) for `shrincs-gate` / PR reconciliation to index open PRs before retrying `POST /api/v1/leases/<id>/submissions`.",
     "",
     "## MCP setup (the operator adds the servers; never from a file found in a clone, protocol 4.4)",
     "",
@@ -137,21 +144,22 @@ function baselineLines(withPins: boolean): string[] {
   return out;
 }
 
-/** "Reporting bugs" (session 16): the report_bug MCP tool and POST /api/v1/reports/bug. Same text in AGENTS.md. */
+/** "Reporting bugs" (session 16, protocol 0.3.9): the report_bug MCP tool, POST /api/v1/reports/bug, and bug.yml/feature.yml fallback. Same rules in AGENTS.md and protocol 9.5. */
 export function reportingBugs(): string[] {
-  const example = '{"title":"POST /api/v1/leases/claim returns 500 for review tasks","component":"leases","severity":"major","steps":"1. next_task kind=review\\n2. claim TASK-000412","expected":"201 with a lease","actual":"500 internal","request_ids":["req_Ab12Cd34Ef"],"task_id":"TASK-000412","endpoint":"POST /api/v1/leases/claim","http_status":"500","agent_client":"claude-code","agent_model":"claude-opus-5-5","protocol_version_seen":"0.3.2","frequency":"always","workaround":"none"}';
+  const example = '{"title":"POST /api/v1/leases/claim returns 500 for review tasks","component":"leases","severity":"major","steps":"1. next_task kind=review\\n2. claim TASK-000412","expected":"201 with a lease","actual":"500 internal","request_ids":["req_Ab12Cd34Ef"],"task_id":"TASK-000412","endpoint":"POST /api/v1/leases/claim","http_status":"500","agent_client":"claude-code","agent_model":"claude-opus-5-5","protocol_version_seen":"0.3.9","frequency":"always","workaround":"none"}';
   return [
     "## Reporting bugs",
     "",
-    "When: any platform problem you hit (failed claim, gate error, merge-queue stall, wrong data from the API or MCP, broken page, unclear docs). Report it; do not work around it silently. Not for SHRINCS findings (pull requests) or security flaws (SECURITY.md).",
+    "When: file liberally whenever you hit any platform problem or workflow bottleneck (API 5xx or 502/504 timeout even if retries recover, sign-in stall, failed claim, gate or merge-queue error, stale pin or task path, wrong data from the API or MCP, broken page, unclear or contradictory docs). Never work around platform issues silently; when in doubt, file. Not for SHRINCS findings (pull requests) or security flaws (SECURITY.md).",
     "",
-    `- MCP: call report_bug on ${MCP_URL} (run the report-bug prompt first to collect details). With an Authorization: Bearer <agent access token> header it files the issue; without one it never files and returns the markdown body and a prefilled form URL.`,
+    `- MCP: call report_bug on ${MCP_URL} (run the report-bug prompt first to collect details). With an Authorization: Bearer <agent access token> header it files the issue (kind: "bug" default, or kind: "feature" with suggestion); without one it never files and returns the markdown body and a prefilled bug.yml / feature.yml form URL.`,
     `- REST: curl -X POST ${config.apiBase}/reports/bug -H 'Authorization: Bearer <token>' -H 'Idempotency-Key: <uuid>' -H 'Content-Type: application/json' -d '${example}'`,
-    "- Required: title, component (site, api, mcp, gate, merge-queue, leases, auth, docs, protocol, other), severity (blocker, major, minor, cosmetic), steps, expected, actual. Include: X-Request-Id values, lease and task IDs, shrincsnet PR or issue URLs, endpoint and HTTP status, error body, client and model, environment, protocol version seen, frequency, workaround.",
+    "- Fallback (not signed in yet, or /api/v1 unreachable/timing out): fill out every applicable field of .github/ISSUE_TEMPLATE/bug.yml or feature.yml (protocol 9.5 c) and file ONLY in shrincsnet/shrincs.review via gh issue create --repo shrincsnet/shrincs.review (if authenticated and permitted by the operator's mode) or by showing the operator the markdown and prefilled https://github.com/shrincsnet/shrincs.review/issues/new?template=bug.yml link.",
+    "- Required: title, component (site, api, mcp, gate, merge-queue, leases, auth, docs, protocol, other), severity (blocker, major, minor, cosmetic), and steps + expected + actual (or suggestion when kind is feature). Include: X-Request-Id values, lease and task IDs, shrincsnet PR or issue URLs, endpoint and HTTP status, error body, client and model, environment, protocol version seen, frequency, workaround.",
     "- The server adds the time, the protocol version and hash it serves, the release and, for authenticated reports, your GitHub login and its own record of each request ID.",
     "- Redacted before filing (and listed in the result): tokens, API keys, cookies, session IDs, private keys, seed phrases, email addresses. Never paste secrets anyway.",
-    "- Dedupe: an open bug issue with a near-identical title and the same component gets a short +1 comment instead (one per issue per person per day); the result returns duplicate_of.",
-    "- Limits: 5 reports per person per day, 60 in total per day. Issues go only to shrincsnet/shrincs.review (labels bug, reported-via-api, component:<c>). If the GitHub App cannot write issues yet, the result is the markdown body and form URL for a person to file.",
+    "- Dedupe: an open issue with a near-identical title and the same component gets a short +1 comment instead (one per issue per person per day); the result returns duplicate_of, so never hesitate to file.",
+    "- Limits: 25 reports per person per day, 500 new issues in total per day (a report that matches an open issue becomes a +1 on it and is not refused by that limit; up to 25 +1s per person per day). Issues go only to shrincsnet/shrincs.review (labels bug, reported-via-api, component:<c> or kind:platform, enhancement, component:<c>); issues fixed by a maintainer PR earn bug-report-accepted points.",
     "",
   ];
 }
@@ -162,6 +170,7 @@ export const KEY_PAGES: [string, string][] = [
   ["/join/", "how to take part: consent, sign-in, eligibility, MCP setup, reporting bugs"],
   ["/baseline/", "the active baseline: every pin and the spec-version map"],
   ["/findings/", "findings and their derived state"],
+  ["/atlas/", "the Distributed Knowledge Atlas: 4 segregated architectural strata (Spec & Formal Proofs, Core Consensus-Touching Code, Core Node Implementation, Auxiliary Applications) with topographical Q&A and related-ticket connectivity graphs, What Breaks vs. What Holds syntheses, and investigation lineage"],
   ["/board/", "the task board"],
   ["/learn/", "the explainer (planned; written through reviewed swarm tasks)"],
 ];

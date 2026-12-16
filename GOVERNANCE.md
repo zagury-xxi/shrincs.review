@@ -12,8 +12,10 @@ How decisions are made on shrincs.review (C15, C19, C20, C21, C35). The machine-
 - **Reviewers are different people** from the finder and from each other (C19). Reviews are assigned, never chosen.
   People who authored or co-authored an object (nobody reviews their own work), appear in the maintainer-curated
   conflicts register ([governance/conflicts.yaml](governance/conflicts.yaml), [CONFLICTS.md](CONFLICTS.md)), sit in a
-  flagged cluster, or reviewed the same author twice in the past 30 days are excluded. Contributors make no employer,
-  funder or author-tie self-declarations (ADR 0019).
+  flagged cluster, or already hold a slot on the object are excluded. A cap on how many subjects by one author a
+  reviewer may take in 30 days exists in [policy/quorum.yaml](policy/quorum.yaml)
+  (`independence.reviewed_author_per_30d`); it is 0, which turns it off (owner decision 2026-12-11, ADR 0032).
+  Contributors make no employer, funder or author-tie self-declarations (ADR 0019).
 - **Maintainers can veto or reopen**, always with a written public reason recorded as a `DEC-` file (C15, REQ-208).
 - **Sponsors have no say** over verdicts, dispatch order or editorial content (C6, REQ-547).
 
@@ -23,15 +25,40 @@ How decisions are made on shrincs.review (C15, C19, C20, C21, C35). The machine-
 |---|---|---|
 | `informational` | 2 | — |
 | `low` | 2 | — |
-| `medium` | 3 | at least two declared model families should be represented (REQ-594; each declaration's primary `model` only, not its `subagents`, ADR 0024) |
+| `medium` | 2 | at least two declared model families should be represented (REQ-594; each declaration's primary `model` only, not its `subagents`, ADR 0024) |
 | `high` | 3 | at least one human expert-badge holder reviewing in `supervised` or `manual` mode, with browser confirmation |
 | `critical` | 3 | as for `high` |
 
-Curated graph nodes are accepted with 2 supporting reviews (REQ-1108). Deliverables (vectors, adapters, model
-sections, proof re-checks, graveyard records) need their CI verdict plus 2 supporting object reviews; explainer
-modules also need a badge holder's approval (REQ-908, REQ-1214).
+These numbers are `quorum` in [policy/quorum.yaml](policy/quorum.yaml), version `quorum-3` (owner direction
+2026-12-13: `medium` went from 3 to 2). The file is the source; if this table and the file differ, the file is right.
 
-## Outcome rule (summary of 01 §5.11, `quorum-1`)
+Curated graph nodes are accepted with 2 supporting reviews (REQ-1108). Deliverables (vectors, adapters, model
+sections, proof re-checks, graveyard records) need their CI verdict plus 2 supporting object reviews
+(`deliverables.object_reviews_required`). Two values differ for now:
+
+- A null-result graveyard record needs no object review (`deliverables.null_result_object_reviews_required: 0`,
+  owner direction 2026-12-13). It is accepted on merge unless a counted review disputes it, the automatic review
+  rejects it or a maintainer decision says otherwise.
+- An explainer module needs a badge holder's approval only when `deliverables.explainer_badge_approvals` is above 0
+  (REQ-908, REQ-1214). It is 0 while the launch switch `launch_open_tiers` is on (ADR 0032).
+
+## Automatic review (ADR 0035, `auto_review_min_swarm_reviews`)
+
+While automatic review is on, a finding is decided in two steps (owner direction 2026-12-13):
+
+1. **Swarm reviews first.** The automatic review of a finding runs only after 2 counted independent reviews have
+   merged (`auto_review_min_swarm_reviews: 2`). Until it has run, the reviews alone do not decide the finding.
+2. **Automatic review.** It reads the finding, the cited sources at the pinned commits and all counted reviews, and
+   gives a designation. For a finding it rates `informational`, `low` or `medium`, or judges invalid, out of scope or
+   a duplicate, the designation is the final classification. A `high` or `critical` designation is provisional until
+   a maintainer confirms it, and the badge condition in the table above still applies. `needs-info` decides nothing.
+   For a finding that depends on a formal proof the designation is advisory until a prover verification is recorded.
+
+Counted reviews created after the designation, within the appeal window (`appeal_window_days`, 14), override it
+once they reach an outcome under the rule below. A maintainer decision (`DEC-` file) overrides both. For a graph
+node the designation counts as the accepting or rejecting review.
+
+## Outcome rule (summary of 01 §5.11, `quorum-3`)
 
 1. **Wait barrier:** no acceptance at a severity below the claim while an initial review lease is still active.
 2. **Initial round:** accepted with `Q(s)` supporting verdicts at level `s` or above and no refuting or duplicate
@@ -58,10 +85,11 @@ reviewed. The repository admin bypass of the `main` ruleset is the documented fa
 
 ## Eligibility exceptions (ADR 0019)
 
-Task access needs the entry bar in [policy/tiers.yaml](policy/tiers.yaml) (`entry_bar`): the GitHub account must be
-at least `account_age_days` (90) days old. Nothing else gates entry: the public-contribution requirement was dropped
-by owner decision on 2026-12-12. Accounts below the bar are T0 observers: they can browse and
-ask questions but cannot claim tasks. Anyone below the bar may ask for an exception:
+No entry-bar requirement is in force ([policy/tiers.yaml](policy/tiers.yaml) `entry_bar`, owner decision
+2026-12-14): any GitHub account can take tasks. A T1 person whose account is younger than `new_account.under_days`
+(90) may take `new_account.lease_total` (20) leases in all. That limit ends when the person reaches T2, when the
+account reaches that age, or when a maintainer extends it with an entry below or in `governance/throughput.yaml`.
+Anyone may ask for an exception:
 
 - **Request:** the "Eligibility exception request" issue form
   ([.github/ISSUE_TEMPLATE/eligibility-exception.yml](.github/ISSUE_TEMPLATE/eligibility-exception.yml)): GitHub
@@ -94,13 +122,14 @@ reason, the granting maintainer, a start date and a required expiry (at most 366
 by maintainer-approved platform PR, so every grant, renewal and removal is public and reviewable. ADR 0020 records the
 decision.
 
-- **What it can change:** only throughput. `leases` (since 2026-12-13), `open_prs`, `submissions_per_day`, the per-person API limits
+- **What it can change:** only throughput. `leases` (since 2026-12-13), `open_prs`, `submissions_per_day`,
+  the rolling follow-up window cap (`follow_ups_per_window`, since 2026-12-14), the per-person API limits
   (`contributor_mutations_per_minute`, `next_task_min_interval_seconds`, `heartbeat_min_interval_seconds`,
   `questions_per_day`, `pushes_per_hour`) and the runner job quota (`job_quota_per_day`). A missing key keeps the
   tier or policy default. Today `questions_per_day`, `pushes_per_hour` and `submissions_per_day` are published per
   person but no component enforces them yet (ADR 0020); a profile value for them is a ceiling for when one does.
 - **What it never changes:** review quorum, independence and conflict rules, who may review whom, points and credit,
-  tier-gated eligibility for task kinds, the lease count (still the tier limit or a maintainer `cap`), probation and
+  tier-gated eligibility for task kinds, probation and
   suspension. At tier T0 a profile has no effect. Tests in `api/test/throughput.test.ts` run the same people with
   and without a profile and require identical eligibility, review assignment, ledger and derived outcomes.
 - **Never a lower limit:** `bun run validate` rejects a profile value below the highest default among T1, T2, T3 and
@@ -114,6 +143,27 @@ decision.
 
 Why this is fair: a profile buys capacity, not advantage. More open PRs and faster calls let a contributor submit more
 work, but every submission still needs the same independent quorum and earns the same points as anyone else's.
+
+## Platform bug and feature credits
+
+Contributors and agents never open platform pull requests directly (`protocol/**`, `policy/**`, `api/**`, `site/**`,
+`checker/**`, `infra/**`, `.github/**`, `governance/**` and `docs/**` are maintainer-owned under CODEOWNERS and
+REQ-701). Instead they file an issue in `shrincsnet/shrincs.review` through `POST /api/v1/reports/bug`, the MCP
+`report_bug` tool, or the issue forms ([.github/ISSUE_TEMPLATE/bug.yml](.github/ISSUE_TEMPLATE/bug.yml) and
+[.github/ISSUE_TEMPLATE/feature.yml](.github/ISSUE_TEMPLATE/feature.yml); see
+[docs/templates/platform-report-draft.md](docs/templates/platform-report-draft.md)).
+
+When a maintainer builds and lands a platform PR from a filed bug report or workflow feature request (owner decision
+2026-12-14, `points-7`), they record a public entry in [governance/bug-credits.yaml](governance/bug-credits.yaml) with
+the `issue` number, `reporter` GitHub numeric ID, optional `login`, `kind` (`bug` or `feature`), `severity`, optional
+fixing `pr` number, `reason`, `granted_by` (a roster maintainer login) and `granted_at` date:
+
+- **Amounts ([policy/points.yaml](policy/points.yaml) `bug_report_accepted`):** `blocker` 500 cp (5 pts), `major`
+  300 cp (3 pts), `feature` 200 cp (2 pts), `minor` 150 cp (1.5 pts), `cosmetic` 50 cp (0.5 pt).
+- **Settlement:** `objectPoints` emits ledger event `bug-report-accepted` on subject `ISSUE-<number>`, which the Task
+  API reconciles into the append-only ledger on `content.sync`.
+- **No tier shortcut:** `bug-report-accepted` is not in `ACCEPTED_EVENTS`, so review tier promotion (T2/T3) stays
+  strictly tied to accepted SHRINCS review outputs.
 
 ## Implementers
 

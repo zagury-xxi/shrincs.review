@@ -19,6 +19,8 @@ export const AUTO_REVIEW_VERDICTS = ["valid", "invalid", "duplicate", "needs-inf
 export type AutoReviewVerdict = (typeof AUTO_REVIEW_VERDICTS)[number];
 export const CITATION_CHECKS = ["supports", "contradicts", "not-found"] as const;
 export type CitationCheck = (typeof CITATION_CHECKS)[number];
+/** How conservative a citation judgement is: when one file is judged twice, the higher rank wins. */
+const CHECK_RANK: Record<CitationCheck, number> = { supports: 0, "not-found": 1, contradicts: 2 };
 const SEVERITIES: Severity[] = ["informational", "low", "medium", "high", "critical"];
 export const REASONING_MAX_WORDS = 300;
 
@@ -139,20 +141,39 @@ export function parseAutoReviewOutput(text: string, kind: AutoReviewKind, citati
   if (kind === "object") severity = null;
   if (typeof o.confidence !== "number" || !Number.isFinite(o.confidence) || o.confidence < 0 || o.confidence > 1) return { ok: false, error: "confidence" };
   if (!Array.isArray(o.citations)) return { ok: false, error: "citations" };
-  const known = new Set(citations.map((c) => `${c.pin}\u0000${c.path}`));
+  // A record may cite one file at several line ranges, so the input can hold the same pin and path more than once.
+  // The output may list a pin and path at most as often as the input does (matching on line ranges would reject a
+  // model that writes "765-787" as "L765-L787").
+  const citationAllowance = new Map<string, number>();
+  for (const c of citations) {
+    const citKey = `${c.pin}\u0000${c.path}`;
+    citationAllowance.set(citKey, (citationAllowance.get(citKey) ?? 0) + 1);
+  }
   const cits: AutoReviewCitation[] = [];
   for (const c of o.citations as unknown[]) {
     if (typeof c !== "object" || c === null) return { ok: false, error: "citation" };
     const r = c as Record<string, unknown>;
     if (typeof r.pin !== "string" || typeof r.path !== "string" || !CITATION_CHECKS.includes(r.check as CitationCheck)) return { ok: false, error: "citation fields" };
-    if (!known.has(`${r.pin}\u0000${r.path}`)) return { ok: false, error: `citation ${r.pin} ${r.path} was not in the input` };
+    const citKey = `${r.pin}\u0000${r.path}`;
+    const allowance = citationAllowance.get(citKey);
+    if (allowance === undefined) return { ok: false, error: `citation ${r.pin} ${r.path} was not in the input` };
+    if (allowance === 0) {
+      // Models often judge one file twice. Rejecting the whole output for that left hundreds of findings with no
+      // designation at all (production 2026-12-13..15: "duplicate citation", panel "no votes"). Fold the extra
+      // judgement into the earlier one instead, keeping the more conservative check so a "contradicts" is never lost.
+      const prev = [...cits].reverse().find((x) => x.pin === r.pin && x.path === r.path)!;
+      if (CHECK_RANK[r.check as CitationCheck] > CHECK_RANK[prev.check]) prev.check = r.check as CitationCheck;
+      continue;
+    }
+    citationAllowance.set(citKey, allowance - 1);
     cits.push({ pin: r.pin, path: r.path, ...(typeof r.lines === "string" ? { lines: r.lines } : {}), check: r.check as CitationCheck, ...(typeof r.note === "string" ? { note: r.note.slice(0, 500) } : {}) });
   }
   // Every cited excerpt must be judged.
   for (const c of citations) if (!cits.some((x) => x.pin === c.pin && x.path === c.path)) return { ok: false, error: `citation ${c.pin} ${c.path} not judged` };
   let dup: string | null = null;
   if (o.duplicate_of !== null && o.duplicate_of !== undefined) {
-    if (typeof o.duplicate_of !== "string" || !/^FND-\d{6}$/.test(o.duplicate_of)) return { ok: false, error: "duplicate_of" };
+    if (typeof o.duplicate_of !== "string" || !/^FND-\d{6,}$/.test(o.duplicate_of)) return { ok: false, error: "duplicate_of" };
+    if (verdict !== "duplicate") return { ok: false, error: "duplicate_of is only valid when verdict is duplicate" };
     dup = o.duplicate_of;
   }
   if (verdict === "duplicate" && !dup) return { ok: false, error: "duplicate verdict needs duplicate_of" };
@@ -170,7 +191,7 @@ Method:
 1. Verify every citation: compare what the record says the cited excerpt says with the excerpt text provided (fetched at the pinned commit). Mark each citation "supports", "contradicts" or "not-found" (excerpt missing, out of range, or does not contain what is claimed).
 2. Reproduce the claim's reasoning step by step against the source excerpts. A claim that does not follow from the cited sources is "invalid" or "needs-info" (when it might be right but the record lacks what is needed to check it).
 3. Duplicates: if one of the listed existing findings makes the same claim about the same target, the verdict is "duplicate" with duplicate_of set to its ID. Only earlier findings are listed; a finding is never a duplicate of a later one.
-4. Scope: claims outside the severity policy's scope (including its out_of_scope list) are "out-of-scope".
+4. Scope: claims matching out_of_scope (or targeting unrelated third-party software outside the pinned SHRINCS baseline) are "out-of-scope". in_launch_scope lists priority focus areas, not an exhaustive allowlist: valid informational, low, or higher findings on pinned SHRINCS specifications, proofs, and in-scope implementations are in scope even when outside those priority topics.
 5. Severity (findings only, when valid): judge it yourself with the severity policy below; do not copy the claimed severity.
 6. Plain writing (findings only): the record must be readable by someone who knows the cited sources and nothing about this project. Check its title, summary, claim and opening sections for terms that appear neither in the provided excerpts nor with a definition in the record (coined names, project identifiers used as if the reader knew them). If such terms keep you from checking the claim, the verdict is "needs-info". In every case where you find any, begin the reasoning with "Unclear terms: " followed by the terms, then continue.
 7. proof_related: true when the record depends on a formal proof (Lean, Rocq or another proof development), or claims that a proof is wrong, incomplete or does not represent the specification or code; otherwise false. Such a record is decided only after a prover checks it; your verdict is advisory.
@@ -178,7 +199,7 @@ Method:
 
 Output: ONLY one JSON object, no prose, no code fence, exactly these keys:
 {"verdict":"valid|invalid|duplicate|needs-info|out-of-scope","severity":"informational|low|medium|high|critical"|null,"confidence":0..1,"citations":[{"pin":"...","path":"...","lines":"a-b","check":"supports|contradicts|not-found","note":"..."}],"duplicate_of":"FND-nnnnnn"|null,"reasoning":"at most 300 words","proof_related":true|false}
-Every citation listed in the input must appear once in "citations". severity is null for graph objects and for non-valid findings.`;
+Every citation listed in the input must appear once in "citations". severity is null for graph objects and for non-valid findings. Peer reviews use spellings such as "valid-narrower" or "duplicate-of"; NEVER use those in "verdict" — use "valid" (with the narrowed severity) or "duplicate" (with duplicate_of set).`;
 
 /** The user message. Record and neighbours stay inside their envelopes; excerpts are wrapped too (upstream text is data). */
 export function buildAutoReviewPrompt(job: AutoReviewJob, excerpts: CitationExcerpt[]): string {
@@ -216,11 +237,139 @@ export function buildAutoReviewPrompt(job: AutoReviewJob, excerpts: CitationExce
 
 export const RETRY_NOTE = "\n\nYour previous answer was not a valid JSON object matching the required schema. Return ONLY the JSON object.";
 
+// ---------------------------------------------------------------- review panel (owner decision 2026-12-14)
+//
+// The Lambda asks a panel of models, cheapest first. The first two review every item; when they agree on verdict,
+// severity and duplicate_of, that is the result. Otherwise (or when one fails) the next model is asked, and the
+// result is the strict majority verdict. No strict majority (e.g. a three-way split) fails the job: it stays
+// auto-review-failed for an operator, it is never guessed. Rules for the merged output:
+//   severity      upper median of the majority voters' severities (two voters: the higher one)
+//   duplicate_of  only for a duplicate verdict: most common among majority voters, ties to the earliest finding
+//   confidence    mean of the majority voters' confidence x share of votes in the majority
+//   proof_related any voter (the prover rule makes the designation advisory, the cautious side)
+//   citations     plurality per citation over all voters; ties to contradicts, then not-found, then supports
+//   reasoning     the first majority voter's reasoning (one whose severity matches), then a tally suffix
+
+export interface AutoReviewVote {
+  model: string;
+  output: AutoReviewOutput;
+}
+
+export type PanelResult = { ok: true; value: AutoReviewOutput; majority: number; total: number } | { ok: false; error: string };
+
+/** `global.amazon.ergo-1.0` -> `ergo-1.0`, `deepseek.v3.2` -> `deepseek.v3.2` (labels in reasoning and errors). */
+export function shortModelName(model: string): string {
+  const withoutGeo = model.replace(/^(?:global|us|eu|apac)\./, "");
+  const stripped = withoutGeo.replace(/^[a-z0-9-]+\./, "");
+  return /^v?\d/i.test(stripped) ? withoutGeo : stripped;
+}
+
+const voteLabel = (v: AutoReviewVote) =>
+  `${shortModelName(v.model)}: ${v.output.verdict}${v.output.verdict === "valid" && v.output.severity ? `/${v.output.severity}` : ""}${v.output.verdict === "duplicate" && v.output.duplicate_of ? `/${v.output.duplicate_of}` : ""}`;
+
+/** All votes agree on everything that sets the designation's effect (verdict, severity, duplicate_of). */
+export function panelUnanimous(votes: AutoReviewVote[]): boolean {
+  if (votes.length === 0) return false;
+  const [a] = votes;
+  return votes.every((v) => v.output.verdict === a!.output.verdict
+    && (v.output.verdict !== "valid" || v.output.severity === a!.output.severity)
+    && (v.output.verdict !== "duplicate" || v.output.duplicate_of === a!.output.duplicate_of));
+}
+
+const CHECK_TIE_ORDER: CitationCheck[] = ["contradicts", "not-found", "supports"];
+
+/** Merge panel votes into one output (rules above). `minAgree` is the least number of voters that must agree. */
+export function mergePanelVotes(votes: AutoReviewVote[], minAgree: number): PanelResult {
+  const n = votes.length;
+  const tally = (): string => votes.map(voteLabel).join("; ");
+  if (n === 0) return { ok: false, error: "no votes" };
+  const counts = new Map<AutoReviewVerdict, number>();
+  for (const v of votes) counts.set(v.output.verdict, (counts.get(v.output.verdict) ?? 0) + 1);
+  const [verdict, c] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]!;
+  if (c * 2 <= n || c < minAgree) return { ok: false, error: `no majority (${tally()})` };
+  const majority = votes.filter((v) => v.output.verdict === verdict);
+
+  // Severity only means something for a valid verdict (the prompt asks for null otherwise).
+  let severity: Severity | null = null;
+  const sevs = verdict !== "valid" ? [] : majority.map((v) => v.output.severity).filter((s): s is Severity => s !== null).sort((a, b) => SEVERITIES.indexOf(a) - SEVERITIES.indexOf(b));
+  if (sevs.length > 0) severity = sevs[Math.floor(sevs.length / 2)]!;
+
+  let duplicate_of: string | null = null;
+  if (verdict === "duplicate") {
+    const dups = new Map<string, number>();
+    for (const v of majority) if (v.output.duplicate_of) dups.set(v.output.duplicate_of, (dups.get(v.output.duplicate_of) ?? 0) + 1);
+    duplicate_of = [...dups.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0] ?? null;
+  }
+
+  const confidence = Math.round((majority.reduce((a, v) => a + v.output.confidence, 0) / majority.length) * (c / n) * 100) / 100;
+
+  const byKey = new Map<string, AutoReviewCitation[]>();
+  for (const v of votes) {
+    for (const cit of v.output.citations) {
+      const key = `${cit.pin}\u0000${cit.path}\u0000${cit.lines ?? ""}`;
+      const list = byKey.get(key);
+      if (list) list.push(cit);
+      else byKey.set(key, [cit]);
+    }
+  }
+  const citations: AutoReviewCitation[] = [...byKey.values()].map((list) => {
+    const checks = new Map<CitationCheck, number>();
+    for (const x of list) checks.set(x.check, (checks.get(x.check) ?? 0) + 1);
+    const check = [...checks.entries()].sort((a, b) => b[1] - a[1] || CHECK_TIE_ORDER.indexOf(a[0]) - CHECK_TIE_ORDER.indexOf(b[0]))[0]![0];
+    const pick = list.find((x) => x.check === check)!;
+    return { pin: pick.pin, path: pick.path, ...(pick.lines !== undefined ? { lines: pick.lines } : {}), check, ...(pick.note !== undefined ? { note: pick.note } : {}) };
+  });
+
+  const lead = majority.find((v) => v.output.severity === severity) ?? majority[0]!;
+  const suffix = n > 1 ? ` [Panel ${c}/${n}: ${tally()}]` : "";
+  const room = Math.max(1, REASONING_MAX_WORDS - words(suffix));
+  const leadWords = lead.output.reasoning.trim().split(/\s+/);
+  const body = leadWords.length > room ? `${leadWords.slice(0, room - 1).join(" ")} …` : leadWords.join(" ");
+  const reasoning = `${body}${suffix}`;
+
+  return {
+    ok: true, majority: c, total: n,
+    value: { verdict, severity, confidence, citations, duplicate_of, reasoning, proof_related: votes.some((v) => v.output.proof_related) },
+  };
+}
+
 export type DesignationEffect = "decides" | "provisional";
 
-export function designationEffect(kind: AutoReviewKind, severity: Severity | null, verdict: AutoReviewVerdict): DesignationEffect {
-  if (kind === "object") return "decides";
-  if (verdict === "valid" && (severity === "high" || severity === "critical")) return "provisional";
+/** Minimum model confidence for an unconfirmed `valid` designation on a TVS-* or ADP-* deliverable to auto-accept. */
+export const DELIVERABLE_CONFIRM_MIN_CONFIDENCE = 0.75;
+
+const UNVERIFIED_EXECUTION_RE =
+  /\b(could not (be )?verif|cannot (be )?verif|can't (be )?verif|unable to (verif|execut|run)|not independently (verif|execut)|without (running|executing|verifying) (the )?(harness|vectors|adapter|tests?)|harness( output)? (could|can) ?not be|(test )?vectors (could|can) ?not be)\b/i;
+
+/** Whether auto-review reasoning explicitly admits that vectors, adapters, or harness execution could not be verified. */
+export function hasUnverifiedExecutionCaveat(reasoning: string | null | undefined): boolean {
+  return typeof reasoning === "string" && UNVERIFIED_EXECUTION_RE.test(reasoning);
+}
+
+/** Whether `objectId` is a cross-test vector set (`TVS-*`) or adapter (`ADP-*`) whose execution requires verification. */
+export function isExecutionDeliverable(objectId: string | null | undefined): boolean {
+  return typeof objectId === "string" && /^(TVS|ADP)-/.test(objectId);
+}
+
+export function designationEffect(
+  kind: AutoReviewKind,
+  severity: Severity | null,
+  verdict: AutoReviewVerdict,
+  opts?: { object?: string; claimedSeverity?: Severity | null; confidence?: number; reasoning?: string },
+): DesignationEffect {
+  if (kind === "object") {
+    if (
+      verdict === "valid" &&
+      isExecutionDeliverable(opts?.object) &&
+      (hasUnverifiedExecutionCaveat(opts?.reasoning) ||
+        (typeof opts?.confidence === "number" && opts.confidence < DELIVERABLE_CONFIRM_MIN_CONFIDENCE))
+    ) {
+      return "provisional";
+    }
+    return "decides";
+  }
+  const effectiveSev = severity ?? opts?.claimedSeverity ?? null;
+  if (verdict === "valid" && (effectiveSev === "high" || effectiveSev === "critical")) return "provisional";
   return "decides";
 }
 
@@ -265,6 +414,10 @@ export interface Designation {
   /** Prover rule: advisory until prover_verified. */
   proof_related?: boolean;
   prover_verified?: boolean;
+  /** Model confidence in [0, 1] when supplied (used to gate unconfirmed TVS/ADP deliverables). */
+  confidence?: number;
+  /** Whether the model's reasoning admitted vectors/harness/execution could not be independently verified. */
+  unverified_execution?: boolean;
 }
 
 /** Advisory = shown, but sets no outcome (prover rule, before a prover verification is recorded). */
@@ -272,10 +425,31 @@ export function designationAdvisory(d: Pick<Designation, "proof_related" | "prov
   return d.proof_related === true && d.prover_verified !== true;
 }
 
+/**
+ * Whether a designation requires maintainer confirmation (`d.confirmed === true`) before deciding an accepted outcome:
+ * 1. Any designation explicitly marked `effect === "provisional"`;
+ * 2. Any `valid` designation whose designated (or fallback claimed) severity is `high` or `critical`;
+ * 3. Any `valid` designation on a `TVS-*` or `ADP-*` deliverable with confidence < 0.75 or an unverified-execution caveat.
+ */
+export function designationRequiresConfirmation(
+  d: Pick<Designation, "object" | "verdict" | "severity" | "effect" | "confidence" | "unverified_execution">,
+  claimedSeverity?: Severity | null,
+): boolean {
+  if (d.effect === "provisional") return true;
+  if (d.verdict !== "valid") return false;
+  const effectiveSev = d.severity ?? claimedSeverity ?? null;
+  if (effectiveSev === "high" || effectiveSev === "critical") return true;
+  if (isExecutionDeliverable(d.object)) {
+    if (d.unverified_execution === true) return true;
+    if (typeof d.confidence === "number" && d.confidence < DELIVERABLE_CONFIRM_MIN_CONFIDENCE) return true;
+  }
+  return false;
+}
+
 /** The finding state a designation sets, or null when it sets none. */
-export function designationState(d: Designation): "accepted" | "refuted" | "duplicate" | null {
+export function designationState(d: Designation, claimedSeverity?: Severity | null): "accepted" | "refuted" | "duplicate" | null {
   if (designationAdvisory(d)) return null;
-  if (d.effect === "provisional" && !d.confirmed) return null;
+  if (designationRequiresConfirmation(d, claimedSeverity) && !d.confirmed) return null;
   if (d.verdict === "valid") return "accepted";
   if (d.verdict === "invalid" || d.verdict === "out-of-scope") return "refuted";
   if (d.verdict === "duplicate" && d.duplicate_of) return "duplicate";

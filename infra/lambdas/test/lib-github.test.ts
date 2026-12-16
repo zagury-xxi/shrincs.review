@@ -4,7 +4,7 @@ import { AnonymousTokenSource, StaticTokenSource } from "../lib/broker-client.ts
 import type { TokenSource } from "../lib/ports.ts";
 import { fakeFetch, jsonResponse, type FakeRoute } from "../lib/fakes.ts";
 import { httpAttempt, runHttpClient } from "../lib/http-attempt.ts";
-import { API_VERSION, BudgetExhaustedError, DEFAULT_DOWNLOAD_TIMEOUT_MS, DEFAULT_MAX_WAIT_MS, DEFAULT_TIMEOUT_MS, endpointShape, assertOrgRepo, assertOrgWrite, GitHubClient, GitHubError, RateLimitedError, USER_AGENT, hookDeliveryId, isJsonBody, parseHookDeliveries, parseLink } from "../lib/github.ts";
+import { API_VERSION, BudgetExhaustedError, DEFAULT_DOWNLOAD_TIMEOUT_MS, DEFAULT_MAX_WAIT_MS, DEFAULT_TIMEOUT_MS, effectivePrAuthor, endpointShape, assertOrgRepo, assertOrgWrite, GitHubClient, GitHubError, RateLimitedError, USER_AGENT, hookDeliveryId, isJsonBody, parseHookDeliveries, parseLink } from "../lib/github.ts";
 
 const API = "https://api.github.test";
 const REPO = "shrincsnet/shrincs.review";
@@ -381,6 +381,34 @@ describe("GitHubClient", () => {
     expect(f.requests.every((r) => r.headers.authorization === "Bearer ghs_reader")).toBe(true);
   });
 
+  it("getHeadFileMode returns 100644/100755 for blobs and undefined for symlinks, submodules, truncated trees, or missing files", async () => {
+    const ref = "a".repeat(40);
+    const { gh } = client([(r) => {
+      const m = new RegExp(`^/repos/${REPO}/git/trees/(.+)$`).exec(r.url.pathname);
+      if (!m) return undefined;
+      const spec = decodeURIComponent(m[1]!);
+      if (spec === `${ref}:sub/dir`) {
+        return jsonResponse({
+          truncated: false,
+          tree: [
+            { path: "regular.md", mode: "100644", type: "blob" },
+            { path: "run.sh", mode: "100755", type: "blob" },
+            { path: "link", mode: "120000", type: "blob" },
+            { path: "mod", mode: "160000", type: "commit" },
+          ],
+        });
+      }
+      if (spec === `${ref}:trunc`) return jsonResponse({ truncated: true, tree: [{ path: "a.md", mode: "100644", type: "blob" }] });
+      return jsonResponse({ message: "Not Found" }, 404);
+    }]);
+    expect(await gh.getHeadFileMode(ref, "sub/dir/regular.md")).toBe("100644");
+    expect(await gh.getHeadFileMode(ref, "sub/dir/run.sh")).toBe("100755");
+    expect(await gh.getHeadFileMode(ref, "sub/dir/link")).toBeUndefined();
+    expect(await gh.getHeadFileMode(ref, "sub/dir/mod")).toBeUndefined();
+    expect(await gh.getHeadFileMode(ref, "sub/dir/missing.md")).toBeUndefined();
+    expect(await gh.getHeadFileMode(ref, "trunc/a.md")).toBeUndefined();
+  });
+
   it("enqueues through GraphQL and surfaces GraphQL errors", async () => {
     let fail = false;
     const { gh, f } = client([(r) => {
@@ -523,5 +551,62 @@ describe("no writes outside the shrincsnet organisation (protocol F4, ADR 0018)"
     expect(() => assertOrgWrite("POST", "/repos/shrincsnet/shrincs.review/check-runs")).not.toThrow();
     expect(() => assertOrgWrite("POST", "/graphql")).not.toThrow();
     expect(() => assertOrgWrite("POST", "/app/installations/1/access_tokens")).not.toThrow();
+  });
+});
+
+describe("effectivePrAuthor (bot-opened fork PR attribution)", () => {
+  const bot = { id: 999999, login: "shrincs-review-bot[bot]", type: "Bot" };
+  const botByLoginOnly = { id: 999999, login: "shrincs-review-bot[bot]" };
+  const botByTypeOnly = { id: 999999, login: "custom-app", type: "Bot" };
+
+  it("attributes bot-opened fork PRs to head.repo.owner", () => {
+    expect(effectivePrAuthor({
+      targetRepo: REPO,
+      user: bot,
+      headRepoFullName: "alice/shrincs.review",
+      headRepoOwner: { id: 42, login: "alice" },
+    })).toEqual({ author_id: 42, author_login: "alice" });
+
+    expect(effectivePrAuthor({
+      targetRepo: REPO,
+      user: botByLoginOnly,
+      headRepoFullName: "Alice/Shrincs.Review",
+      headRepoOwner: { id: 42, login: "Alice" },
+    })).toEqual({ author_id: 42, author_login: "Alice" });
+
+    expect(effectivePrAuthor({
+      targetRepo: REPO,
+      user: botByTypeOnly,
+      headRepoFullName: "bob/fork",
+      headRepoOwner: { id: 77, login: "bob" },
+    })).toEqual({ author_id: 77, author_login: "bob" });
+  });
+
+  it("keeps the bot's own identity on same-repository bot PRs (e.g. orchestrator)", () => {
+    const orchestrator = { id: 888888, login: "shrincs-review-orchestrator[bot]", type: "Bot" };
+    expect(effectivePrAuthor({
+      targetRepo: REPO,
+      user: orchestrator,
+      headRepoFullName: "ShrincsNet/shrincs.review",
+      headRepoOwner: { id: 1, login: "shrincsnet" },
+    })).toEqual({ author_id: 888888, author_login: "shrincs-review-orchestrator[bot]" });
+  });
+
+  it("keeps pr.user on human-opened fork PRs and when fork owner metadata is missing or invalid", () => {
+    expect(effectivePrAuthor({
+      targetRepo: REPO,
+      user: { id: 55, login: "collaborator", type: "User" },
+      headRepoFullName: "alice/shrincs.review",
+      headRepoOwner: { id: 42, login: "alice" },
+    })).toEqual({ author_id: 55, author_login: "collaborator" });
+
+    for (const badOwner of [undefined, null, { id: 0, login: "alice" }, { id: -5, login: "alice" }, { id: 42, login: "" }]) {
+      expect(effectivePrAuthor({
+        targetRepo: REPO,
+        user: bot,
+        headRepoFullName: "alice/shrincs.review",
+        headRepoOwner: badOwner,
+      })).toEqual({ author_id: 999999, author_login: "shrincs-review-bot[bot]" });
+    }
   });
 });

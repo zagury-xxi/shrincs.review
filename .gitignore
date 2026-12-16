@@ -1,12 +1,19 @@
 node_modules/
 dist/
 .astro/
+.astro-cache/
+.vite-cache/
+.site-shard-*/
+site/.astro-cache/
+site/.vite-cache/
 site/dist/
+site/dist-e2e/
 test-results/
 playwright-report/
 coverage/
-# findings/coverage/ holds coverage notes (area-review template); keep it tracked.
+# Keep coverage notes in the live content and site fixtures.
 !/findings/coverage/
+!/tests/fixtures/content/findings/coverage/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

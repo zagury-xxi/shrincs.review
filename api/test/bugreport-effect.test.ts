@@ -150,10 +150,11 @@ it("enforces per-person and global daily quotas under concurrent filing without 
     comment: async () => ({ url: "comment/1" }),
   };
 
-  // 10 concurrent calls for one person must never exceed perPersonPerDay (5).
-  const calls = Array.from({ length: 10 }, (_, i) =>
+  // Concurrent calls for one person must never exceed perPersonPerDay.
+  const burst = BUG_LIMITS.perPersonPerDay + 5;
+  const calls = Array.from({ length: burst }, (_, i) =>
     Effect.runPromise(Effect.result(fileBugEffect(
-      ctx, 501, { ...bug, title: `Concurrent bug ${i} in distinct area ${"abc".repeat(i + 1)}` }, `req_conc_${i}`,
+      ctx, 501, { ...bug, title: `Concurrent bug ${i} in distinct area ${"abc".repeat((i % 12) + 1)}_${i}` }, `req_conc_${i}`,
     ).pipe(Effect.provideService(BugReportFiler, makeBugReportFiler(filer))))),
   );
   releaseAll();
@@ -161,7 +162,7 @@ it("enforces per-person and global daily quotas under concurrent filing without 
   const filed = outcomes.filter((r) => r._tag === "Success");
   const rejected = outcomes.filter((r) => r._tag === "Failure");
   expect(filed).toHaveLength(BUG_LIMITS.perPersonPerDay);
-  expect(rejected).toHaveLength(10 - BUG_LIMITS.perPersonPerDay);
+  expect(rejected).toHaveLength(burst - BUG_LIMITS.perPersonPerDay);
   expect(created).toBe(BUG_LIMITS.perPersonPerDay);
   for (const r of rejected) {
     expect(r.failure).toBeInstanceOf(ApiError);
@@ -189,7 +190,7 @@ it("enforces per-person and global daily quotas under concurrent filing without 
   };
   const globalCalls = Array.from({ length: 6 }, (_, i) =>
     Effect.runPromise(Effect.result(fileBugEffect(
-      ctx, 900 + i, { ...bug, title: `Global burst ${i} area ${"def".repeat(i + 1)}` }, `req_global_${i}`,
+      ctx, 600 + BUG_LIMITS.globalPerDay + 100 + i, { ...bug, title: `Global burst ${i} area ${"def".repeat(i + 1)}` }, `req_global_${i}`,
     ).pipe(Effect.provideService(BugReportFiler, makeBugReportFiler(globalFiler))))),
   );
   releaseGlobal();
@@ -201,6 +202,39 @@ it("enforces per-person and global daily quotas under concurrent filing without 
   for (const r of globalRejected) {
     expect((r.failure as ApiError).reason).toBe("bug-reports-global-per-day");
   }
+  ctx.db.close();
+});
+
+it("still adds a +1 to an open issue once the day's new-issue limit is reached, and refuses only a new issue", async () => {
+  const { ctx } = makeEnv();
+  const day = ctx.now().toISOString().slice(0, 10);
+  for (let i = 0; i < BUG_LIMITS.globalPerDay; i++) {
+    run(ctx.db, "INSERT INTO bug_reports (id, reporter, day, component, severity, title, outcome, issue_url, at) VALUES (?,?,?,?,?,?,?,?,?)",
+      `BUG-full-${i}`, 600 + i, day, "api", "minor", `seed ${i}`, "filed", `https://example.test/${i}`, ctx.now().toISOString());
+  }
+  const create = vi.fn(async () => ({ number: 99, url: "issue/99" }));
+  const comment = vi.fn(async () => ({ url: "comment/1" }));
+  const filer: IssueFiler = { hasIssuesWrite: async () => true, searchOpenBugs: async () => [issue], create, comment };
+  const file = (person: number, body: Record<string, unknown>, req: string) =>
+    Effect.runPromise(Effect.result(fileBugEffect(ctx, person, body, req).pipe(Effect.provideService(BugReportFiler, makeBugReportFiler(filer)))));
+
+  // The same problem as the open issue: a +1, from two different people, with the day's limit already used.
+  const base = 600 + BUG_LIMITS.globalPerDay + 100;
+  for (const person of [base + 1, base + 2]) {
+    const r = await file(person, bug, `req_plus_${person}`);
+    expect(r._tag).toBe("Success");
+    expect(r._tag === "Success" && r.success).toMatchObject({ filed: false, duplicate_of: issue.url, comment_url: "comment/1" });
+  }
+  expect(comment).toHaveBeenCalledTimes(2);
+
+  // A different problem would be a new issue: refused as before, nothing created and nothing recorded for it.
+  const fresh = await file(base + 3, { ...bug, title: "Completely unrelated export failure in snapshots" }, "req_new");
+  expect(fresh._tag).toBe("Failure");
+  expect(fresh._tag === "Failure" && (fresh.failure as ApiError).reason).toBe("bug-reports-global-per-day");
+  expect(fresh._tag === "Failure" && (fresh.failure as ApiError).category).toBe("rate-limited");
+  expect(fresh._tag === "Failure" && (fresh.failure as ApiError).retryAfter).toBe(3600);
+  expect(create).not.toHaveBeenCalled();
+  expect(all(ctx.db, `SELECT outcome FROM bug_reports WHERE reporter >= ${base} ORDER BY reporter`)).toEqual([{ outcome: "plus-one" }, { outcome: "plus-one" }]);
   ctx.db.close();
 });
 

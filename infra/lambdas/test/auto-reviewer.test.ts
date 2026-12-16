@@ -1,6 +1,7 @@
-import { envelope, RETRY_NOTE, type AutoReviewJob } from "@shrincs/checker";
-import { expect, it, vi } from "vitest";
-import { handle, MODEL_CALL_REJECTED } from "../auto-reviewer/handler.ts";
+import { envelope, mergePanelVotes, parseAutoReviewOutput, REASONING_MAX_WORDS, RETRY_NOTE, shortModelName, type AutoReviewJob } from "@shrincs/checker";
+import { describe, expect, it, vi } from "vitest";
+import { handle, MODEL_CALL_REJECTED, type PanelMember } from "../auto-reviewer/handler.ts";
+import { DEFAULT_PANEL, panelModels } from "../auto-reviewer/main.ts";
 import type { ModelProvider } from "../orchestrator/providers.ts";
 
 const job: AutoReviewJob = {
@@ -52,13 +53,38 @@ it("fetches six at a time, preserves prompt order and shares URL failures only w
   expect(prompt.match(/fetch failed: offline/g)).toHaveLength(2);
 });
 
+it("reports shared citation failures as not-found even with unreadable rejection messages", async () => {
+  const deps = setup();
+  const coerce = vi.fn(() => "unexpected");
+  const failures = [null, undefined, { get message() { throw false; } }, { message: { toString: coerce } }, new Error("x".repeat(101))];
+  const citations = failures.flatMap((_, i) => ["a", "b"].map((suffix) => ({
+    pin: `pin-${i}-${suffix}`, path: `${i}.ts`, repo: "org/repo", commit: "a".repeat(40),
+  })));
+  for (const failure of failures) deps.fetchText.mockRejectedValueOnce(failure);
+  deps.provider.complete.mockResolvedValue(answer(JSON.stringify({
+    ...valid, citations: citations.map((c) => ({ ...c, check: "supports" })),
+  })));
+  const event = await handle({ ...job, citations }, deps);
+  expect(deps.fetchText).toHaveBeenCalledTimes(failures.length);
+  expect(coerce).not.toHaveBeenCalled();
+  expect(deps.provider.complete).toHaveBeenCalledOnce();
+  const prompt = deps.provider.complete.mock.calls[0]![0].user;
+  expect(prompt.match(/fetch failed: unknown error/g)).toHaveLength(8);
+  expect(prompt.match(/fetch failed: x{100}(?!x)/g)).toHaveLength(2);
+  expect(event).toMatchObject({
+    ok: true, cost_micros: 3, result: { citations: citations.map(({ pin }) => ({ pin, check: "not-found" })) },
+  });
+  expect(deps.report).toHaveBeenCalledOnce();
+  expect(deps.report).toHaveBeenCalledWith(event);
+});
+
 it("stops after two invalid answers and reports both charges once", async () => {
   const deps = setup();
   deps.provider.complete.mockResolvedValue(answer("bad"));
   await handle(job, deps);
   expect(deps.provider.complete).toHaveBeenCalledTimes(2);
   expect(deps.report).toHaveBeenCalledTimes(1);
-  expect(deps.report).toHaveBeenCalledWith(expect.objectContaining({ error: "model output failed validation twice", cost_micros: 6 }));
+  expect(deps.report).toHaveBeenCalledWith(expect.objectContaining({ error: "model output failed validation twice: not JSON", cost_micros: 6 }));
 });
 
 it("charges the invalid answer before checking whether a retry fits", async () => {
@@ -90,3 +116,179 @@ it.each([[400, 0, MODEL_CALL_REJECTED], [500, 10, "model call failed"]] as const
     expect(deps.provider.complete).toHaveBeenCalledTimes(1);
   },
 );
+
+describe("cheapest-first review panel", () => {
+  const findingJob: AutoReviewJob = {
+    ...job, kind: "finding", object: "FND-000010", budget_micros: 1_000,
+    citations: [{ pin: "PIN-1", path: "a.ts", repo: "org/repo", commit: "a".repeat(40) }],
+  };
+  const price = { input: 0, output: 1, cache_read: 0, cache_write: 0 };
+  const member = (model: string, payload: unknown, fail?: Error): PanelMember & { complete: ReturnType<typeof vi.fn<ModelProvider["complete"]>> } => {
+    const complete = fail
+      ? vi.fn<ModelProvider["complete"]>().mockRejectedValue(fail)
+      : vi.fn<ModelProvider["complete"]>().mockResolvedValue(answer(typeof payload === "string" ? payload : JSON.stringify(payload)));
+    return { provider: { name: "bedrock", model, complete }, price, maxOutputTokens: 10, complete };
+  };
+  const baseOut = {
+    verdict: "valid", severity: "low", confidence: 0.9,
+    citations: [{ pin: "PIN-1", path: "a.ts", check: "supports" }],
+    duplicate_of: null, reasoning: "verified against excerpt", proof_related: false,
+  };
+
+  it("skips the tie-breaker when the first two models agree on verdict and severity", async () => {
+    const m1 = member("global.amazon.ergo-1.0", baseOut);
+    const m2 = member("global.xai.grok-4.7", { ...baseOut, confidence: 0.8 });
+    const m3 = member("global.moonshotai.kimi-k3.1", { ...baseOut, verdict: "invalid", severity: null });
+    const report = vi.fn(async () => {});
+    const ev = await handle(findingJob, { panel: [m1, m2, m3], fetchText: async () => "code", report, log: () => {} });
+    expect(m1.complete).toHaveBeenCalledOnce();
+    expect(m2.complete).toHaveBeenCalledOnce();
+    expect(m3.complete).not.toHaveBeenCalled();
+    expect(ev).toMatchObject({
+      ok: true, cost_micros: 6, attempts: 2, model: "global.amazon.ergo-1.0+global.xai.grok-4.7",
+      result: { verdict: "valid", severity: "low", confidence: 0.85 },
+    });
+    expect(parseAutoReviewOutput(JSON.stringify(ev.result), "finding", findingJob.citations).ok).toBe(true);
+  });
+
+  it("escalates to the tie-breaker on severity or verdict disagreement and merges 2/3 majority", async () => {
+    const longWords = Array.from({ length: REASONING_MAX_WORDS }, (_, i) => `w${i}`).join(" ");
+    const m1 = member("global.amazon.ergo-1.0", { ...baseOut, severity: "low", proof_related: true });
+    const m2 = member("global.xai.grok-4.7", { ...baseOut, verdict: "invalid", severity: null, citations: [{ pin: "PIN-1", path: "a.ts", check: "contradicts" }] });
+    const m3 = member("global.moonshotai.kimi-k3.1", { ...baseOut, severity: "medium", reasoning: longWords });
+    const ev = await handle(findingJob, { panel: [m1, m2, m3], fetchText: async () => "code", report: async () => {}, log: () => {} });
+    expect(m3.complete).toHaveBeenCalledOnce();
+    expect(ev).toMatchObject({
+      ok: true, cost_micros: 9, attempts: 3,
+      model: "global.amazon.ergo-1.0+global.xai.grok-4.7+global.moonshotai.kimi-k3.1",
+      result: {
+        verdict: "valid", severity: "medium", // upper median of [low, medium]
+        proof_related: true, // OR across all voters
+        citations: [{ pin: "PIN-1", path: "a.ts", check: "supports" }], // 2/3 plurality
+      },
+    });
+    const parsed = parseAutoReviewOutput(JSON.stringify(ev.result), "finding", findingJob.citations);
+    expect(parsed.ok).toBe(true);
+    expect(String((ev.result as { reasoning: string }).reasoning)).toContain("[Panel 2/3: ergo-1.0:");
+  });
+
+  it("recovers via the tie-breaker when one of the cheap models fails", async () => {
+    const m1 = member("global.amazon.ergo-1.0", baseOut);
+    const m2 = member("global.xai.grok-4.7", null, Object.assign(new Error("denied"), { $metadata: { httpStatusCode: 403 } }));
+    const m3 = member("global.moonshotai.kimi-k3.1", baseOut);
+    const ev = await handle(findingJob, { panel: [m1, m2, m3], fetchText: async () => "code", report: async () => {}, log: () => {} });
+    expect(m3.complete).toHaveBeenCalledOnce();
+    expect(ev).toMatchObject({
+      ok: true, cost_micros: 6, model: "global.amazon.ergo-1.0+global.moonshotai.kimi-k3.1",
+      result: { verdict: "valid", severity: "low" },
+    });
+  });
+
+  it("fails cleanly without guessing on a three-way verdict split", async () => {
+    const m1 = member("global.amazon.ergo-1.0", baseOut);
+    const m2 = member("global.xai.grok-4.7", { ...baseOut, verdict: "invalid", severity: null });
+    const m3 = member("global.moonshotai.kimi-k3.1", { ...baseOut, verdict: "needs-info", severity: null });
+    const ev = await handle(findingJob, { panel: [m1, m2, m3], fetchText: async () => "code", report: async () => {}, log: () => {} });
+    expect(ev).toMatchObject({ ok: false, cost_micros: 9, error: expect.stringMatching(/^panel: no majority/) });
+  });
+
+  it("accounts for in-flight parallel calls against the item budget and escalates if tie-breaker still fits", async () => {
+    // Each call's worst case is 10 µUSD (maxOutputTokens 10 * output 1). Budget 15 fits m1 (inFlight=10), blocks m2
+    // in parallel (10 + 10 > 15), and once m1 settles at actual 3 µUSD, m3 fits (3 + 10 <= 15).
+    const m1 = member("global.amazon.ergo-1.0", baseOut);
+    const m2 = member("global.xai.grok-4.7", baseOut);
+    const m3 = member("global.moonshotai.kimi-k3.1", baseOut);
+    const ev = await handle({ ...findingJob, budget_micros: 15 }, { panel: [m1, m2, m3], fetchText: async () => "code", report: async () => {}, log: () => {} });
+    expect(m1.complete).toHaveBeenCalledOnce();
+    expect(m2.complete).not.toHaveBeenCalled();
+    expect(m3.complete).toHaveBeenCalledOnce();
+    expect(ev).toMatchObject({ ok: true, cost_micros: 6 });
+  });
+
+  it("resolves duplicate_of ties to the earliest finding and citation ties conservatively", () => {
+    const merged = mergePanelVotes([
+      { model: "global.amazon.ergo-1.0", output: { ...baseOut, verdict: "duplicate", severity: null, duplicate_of: "FND-000009", citations: [{ pin: "PIN-1", path: "a.ts", check: "supports" }] } },
+      { model: "global.xai.grok-4.7", output: { ...baseOut, verdict: "duplicate", severity: null, duplicate_of: "FND-000003", citations: [{ pin: "PIN-1", path: "a.ts", check: "contradicts" }] } },
+    ], 2);
+    expect(merged).toMatchObject({
+      ok: true,
+      value: { verdict: "duplicate", severity: null, duplicate_of: "FND-000003", citations: [{ pin: "PIN-1", path: "a.ts", check: "contradicts" }] },
+    });
+  });
+
+  it("parses panelModels and shortModelName cleanly", () => {
+    expect(panelModels({}, undefined)).toEqual([...DEFAULT_PANEL]);
+    expect(panelModels({ AUTO_REVIEW_MODELS: " a , b , a " }, "ignored")).toEqual(["a", "b"]);
+    expect(panelModels({ AUTO_REVIEW_MODEL: "us.anthropic.claude-opus-5-5" }, "ignored")).toEqual(["us.anthropic.claude-opus-5-5"]);
+    expect(panelModels({}, "m1+m2")).toEqual(["m1", "m2"]);
+    expect(shortModelName("global.xai.grok-4.7")).toBe("grok-4.7");
+    expect(shortModelName("global.amazon.ergo-1.0")).toBe("ergo-1.0");
+    expect(shortModelName("global.zai.glm-5.4")).toBe("glm-5.4");
+  });
+
+  it("supports multi-range same-file citations (FND-009408) in panel handle", async () => {
+    const multiCits = [
+      { pin: "PIN-1", path: "a.ts", lines: "10-20", repo: "org/repo", commit: "a".repeat(40) },
+      { pin: "PIN-1", path: "a.ts", lines: "50-60", repo: "org/repo", commit: "a".repeat(40) },
+      { pin: "PIN-1", path: "b.ts", lines: "5-15", repo: "org/repo", commit: "a".repeat(40) },
+    ];
+    const m1 = member("global.amazon.ergo-1.0", {
+      ...baseOut,
+      citations: [
+        { pin: "PIN-1", path: "a.ts", lines: "10-20", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "contradicts" },
+        { pin: "PIN-1", path: "b.ts", lines: "5-15", check: "supports" },
+      ],
+    });
+    const m2 = member("global.xai.grok-4.7", {
+      ...baseOut,
+      citations: [
+        { pin: "PIN-1", path: "a.ts", lines: "10-20", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "supports" },
+        { pin: "PIN-1", path: "b.ts", lines: "5-15", check: "supports" },
+      ],
+    });
+    const ev = await handle(
+      { ...findingJob, citations: multiCits },
+      { panel: [m1, m2], fetchText: async () => "line\n".repeat(100), report: async () => {}, log: () => {} },
+    );
+    expect(ev.ok).toBe(true);
+    expect(parseAutoReviewOutput(JSON.stringify(ev.result), "finding", multiCits).ok).toBe(true);
+    // Range 50-60 had 1 contradicts vs 1 supports -> tie breaks conservatively to contradicts.
+    expect((ev.result as { citations: { path: string; lines?: string; check: string }[] }).citations).toEqual([
+      { pin: "PIN-1", path: "a.ts", lines: "10-20", check: "supports" },
+      { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "contradicts" },
+      { pin: "PIN-1", path: "b.ts", lines: "5-15", check: "supports" },
+    ]);
+  });
+
+  it("scales default maxTokens with citation count when not explicitly overridden and propagates validation error", async () => {
+    const mkCits = (n: number) => Array.from({ length: n }, (_, i) => ({
+      pin: `PIN-${i}`, path: `f${i}.ts`, repo: "org/repo", commit: "a".repeat(40),
+    }));
+    const runWithCount = async (n: number) => {
+      const citations = mkCits(n);
+      const complete = vi.fn<ModelProvider["complete"]>().mockResolvedValue(answer(JSON.stringify({
+        ...baseOut, citations: citations.map((c) => ({ pin: c.pin, path: c.path, check: "supports" })),
+      })));
+      await handle(
+        { ...findingJob, budget_micros: 100_000, citations },
+        { provider: { name: "bedrock", model: "test", complete }, price, fetchText: async () => "code", report: async () => {}, log: () => {} },
+      );
+      return complete.mock.calls[0]![0].maxTokens;
+    };
+    expect(await runWithCount(0)).toBe(4000);
+    expect(await runWithCount(20)).toBe(8000);
+    expect(await runWithCount(60)).toBe(16000);
+
+    // Validation error string includes parser detail on twice-failed validation.
+    const complete = vi.fn<ModelProvider["complete"]>().mockResolvedValue(answer(JSON.stringify({
+      ...baseOut, citations: [],
+    })));
+    const ev = await handle(
+      findingJob,
+      { provider: { name: "bedrock", model: "test", complete }, price, maxOutputTokens: 10, fetchText: async () => "code", report: async () => {}, log: () => {} },
+    );
+    expect(ev).toMatchObject({ ok: false, error: "model output failed validation twice: citation PIN-1 a.ts not judged" });
+  });
+});

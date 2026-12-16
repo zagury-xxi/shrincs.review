@@ -8,16 +8,28 @@
 // "new" to the ledger and is posted once, with daily caps applied on each record's own acceptance day.
 import {
   FOLLOW_UP_SUBJECT_PREFIX, OBJECT_POINT_EVENTS, deriveFinding, isReversalEvent, objectPoints, pointsForOutcomes, reconcileLedger, splitHalfEven,
-  type FindingBundle, type FindingOutcome, type LedgerDraft, type PointsPolicy, type RepoContent,
+  type FindingBundle, type FindingOutcome, type LedgerDraft, type PointsHistory, type PointsPolicy, type RepoContent,
 } from "@shrincs/checker";
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
+import { designationLookup } from "./autoreview.ts";
 import type { Ctx } from "./context.ts";
-import { all, get } from "./db.ts";
+import { tx } from "./db.ts";
+import {
+  misalignmentFindingOriginCredit,
+  misalignmentOriginBonusDrafts,
+} from "./graveyard-mission.ts";
 import { QUESTION_SUFFIX } from "./implementers.ts";
+import { linkedAccounts } from "./linked-accounts.ts";
 import { postLedger } from "./ops.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { deriveCtx } from "./tasks.ts";
+import { parseJson } from "./util.ts";
 
 interface LedgerRow {
   seq: number;
+  /** JSON of the agent declaration stored with the row, or null. Not part of the reconciliation. */
+  agent?: string | null;
   person: number;
   centipoints: number;
   event: string;
@@ -27,7 +39,7 @@ interface LedgerRow {
 }
 
 /** Ledger rows in the shape `reconcileLedger` expects (take-backs carry `reversal-of:<event>`). */
-function postedDrafts(rows: LedgerRow[]): LedgerDraft[] {
+function postedDrafts(rows: readonly LedgerRow[]): LedgerDraft[] {
   const bySeq = new Map(rows.map((r) => [r.seq, r]));
   return rows.map((r) => {
     const d: LedgerDraft = { person: r.person, centipoints: r.centipoints, event: r.event, subject: r.subject, policy_version: r.policy_version };
@@ -39,7 +51,8 @@ function postedDrafts(rows: LedgerRow[]): LedgerDraft[] {
   });
 }
 
-const OBJECT_EVENTS = new Set(OBJECT_POINT_EVENTS);
+const OBJECT_EVENTS = new Set([...OBJECT_POINT_EVENTS, "misalignment-origin-bonus"]);
+const DEFAULT_MISALIGNMENT_ORIGIN_BONUS = 500;
 
 /**
  * Entries this settlement owns: everything on a finding, and the graph, deliverable and matched-object-review
@@ -57,7 +70,25 @@ function isSettled(d: LedgerDraft): boolean {
  * set or adapter is then paid the policy's `vectors_by_outcome` / `adapter_by_outcome`).
  */
 function pointsLocked(ctx: Ctx): (subject: string) => number | null {
-  return (subject) => get<{ points_locked: number | null }>(ctx.db, "SELECT l.points_locked FROM lease_ids i JOIN leases l ON l.id = i.lease WHERE i.id = ?", subject)?.points_locked ?? null;
+  const byId = new Map<string, number>();
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      // Only an ID reserved under a lease of the matching kind carries its lock: a TVS/ADP/PRF ID reserved under
+      // some other fixed-points lease would otherwise skip the mission multiplier and the daily deliverable cap.
+      return yield* sql<{ id: string; points_locked: number }>`
+        SELECT i.id, l.points_locked FROM lease_ids i JOIN leases l ON l.id = i.lease
+        WHERE l.points_locked IS NOT NULL AND (
+          (i.prefix = 'TVS' AND l.kind = 'crosstest-vectors')
+          OR (i.prefix = 'ADP' AND l.kind = 'crosstest-adapter')
+          OR (i.prefix = 'PRF' AND l.kind IN ('proof-new', 'proof-recheck')))`;
+    }),
+  );
+  for (const row of rows) {
+    byId.set(row.id, row.points_locked);
+  }
+  return (subject) => byId.get(subject) ?? null;
 }
 
 /**
@@ -67,8 +98,14 @@ function pointsLocked(ctx: Ctx): (subject: string) => number | null {
  * the edit. A clear, or a designation that does not accept (needs-info, invalid, advisory), ends the run.
  */
 export function acceptedSince(ctx: Ctx): Map<string, string> {
-  const rows = all<{ object: string; op: string; at: string; data: string | null }>(ctx.db,
-    "SELECT object, op, at, data FROM audit WHERE op IN ('auto-review.designate', 'auto-review.prover-verified', 'auto-review.clear') ORDER BY seq");
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ object: string; op: string; at: string; data: string | null }>`
+        SELECT object, op, at, data FROM audit WHERE op IN ('auto-review.designate', 'auto-review.prover-verified', 'auto-review.clear') ORDER BY seq`;
+    }),
+  );
   const cur = new Map<string, { valid: boolean; advisory: boolean; since?: string }>();
   for (const r of rows) {
     if (r.op === "auto-review.clear") {
@@ -95,40 +132,131 @@ export function desiredLedger(ctx: Ctx, repo: RepoContent): LedgerDraft[] {
  */
 export function standingKeys(ctx: Ctx, repo: RepoContent): Set<string> {
   const pp = ctx.policy.points as unknown as PointsPolicy;
-  const uncapped: PointsPolicy = { ...pp, graph_daily_cap: Number.MAX_SAFE_INTEGER, pair_cap_per_30d: Number.MAX_SAFE_INTEGER };
+  const uncapped: PointsPolicy = {
+    ...pp,
+    graph_daily_cap: Number.MAX_SAFE_INTEGER,
+    null_result_daily_cap: Number.MAX_SAFE_INTEGER,
+    failed_refutation_daily_cap: Number.MAX_SAFE_INTEGER,
+    deliverable_daily_cap: Number.MAX_SAFE_INTEGER,
+    pair_cap_per_30d: Number.MAX_SAFE_INTEGER,
+    duplicate_free_count_30d: 0,
+    misalignment_origin_bonus: Math.max(pp.misalignment_origin_bonus ?? 0, DEFAULT_MISALIGNMENT_ORIGIN_BONUS),
+    breadth_bonus: pp.breadth_bonus
+      ? { ...pp.breadth_bonus, include_graph_nodes: true, min_finding_severity: "informational" }
+      : undefined,
+  };
   return new Set(desiredFor(ctx, repo, uncapped).filter((d) => d.centipoints !== 0).map(ledgerKey));
 }
 
 const ledgerKey = (d: LedgerDraft) => `${d.person}|${d.event}|${d.subject}`;
 
+function buildSettlementHistory(ctx: Ctx, repo: RepoContent): PointsHistory {
+  const links = linkedAccounts(ctx, repo);
+  return { linked: links.linked };
+}
+
 function desiredFor(ctx: Ctx, repo: RepoContent, pp: PointsPolicy): LedgerDraft[] {
-  const base = deriveCtx(ctx);
+  const base = deriveCtx(ctx, repo);
   const since = acceptedSince(ctx);
+  // Full guardrail amnesty: a promoted MISALIGNMENT disputes the GRV-* record as a "What Holds" claim on the site,
+  // while leaving the original author's null-result-accepted / failed-refutation-accepted payout intact in settlement.
+  const amnestyDesignation = designationLookup(ctx, { includePromotedMisalignments: false, repo });
   const dctx: typeof base = {
     ...base,
     designation: (id) => {
-      const d = base.designation?.(id);
+      const d = amnestyDesignation(id);
       const s = since.get(id);
       return d && s ? { ...d, accepted_since: s } : d;
     },
   };
   const outcomes = repo.findings.map((b) => deriveFinding(b, dctx));
+  const history = buildSettlementHistory(ctx, repo);
+  const paidInCall = new Map<string, number>();
+  const paidTimestamps = new Map<string, number[]>();
+  const acceptedProofSubjects = new Set(
+    runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<{ subject: string }>`
+          SELECT subject FROM ledger
+          WHERE event IN ('proof-accepted', 'proof-recheck-accepted') AND subject LIKE 'PRF-%'
+          GROUP BY subject HAVING SUM(centipoints) > 0`;
+      }),
+    ).map((r) => r.subject),
+  );
   return [
-    ...pointsForOutcomes(repo.findings, outcomes, pp, { ctx: dctx }),
+    ...pointsForOutcomes(repo.findings, outcomes, pp, { ctx: dctx, repo, history, paidTimestamps }, paidInCall),
     ...followUpCredit(ctx, repo.findings, outcomes, pp),
-    ...objectPoints(repo, dctx, pp, { pointsLocked: pointsLocked(ctx) }),
+    ...misalignmentOriginBonusDrafts(ctx, repo, pp),
+    ...misalignmentFindingOriginCredit(ctx, repo, outcomes, pp),
+    ...objectPoints(repo, dctx, pp, { pointsLocked: pointsLocked(ctx), findingOutcomes: outcomes, history, paidInCall, paidTimestamps, acceptedProofSubjects }),
   ].filter(isSettled);
 }
 
-/** Latest not-yet-reversed row for the reversed (person, event, subject). */
-function reversalTarget(rows: LedgerRow[], d: LedgerDraft): number | null {
-  const event = d.note?.startsWith("reversal-of:") ? d.note.slice("reversal-of:".length) : undefined;
-  const reversed = new Set(rows.map((r) => r.reverses).filter((x): x is number => x !== null));
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const r = rows[i]!;
-    if (r.person === d.person && r.subject === d.subject && r.event === event && !reversed.has(r.seq)) return r.seq;
+/** Index of unreversed ledger rows by (person, event, subject), oldest to newest, for O(1) reversal targeting. */
+function buildReversalIndex(rows: readonly LedgerRow[]): Map<string, number[]> {
+  const reversed = new Set<number>();
+  for (const r of rows) if (r.reverses !== null) reversed.add(r.reverses);
+  const byKey = new Map<string, number[]>();
+  for (const r of rows) {
+    if (reversed.has(r.seq)) continue;
+    const key = `${r.person}|${r.event}|${r.subject}`;
+    const list = byKey.get(key);
+    if (list) list.push(r.seq);
+    else byKey.set(key, [r.seq]);
   }
-  return null;
+  return byKey;
+}
+
+/** Pop the latest not-yet-reversed row for the reversed (person, event, subject). */
+function takeReversalTarget(index: Map<string, number[]>, d: LedgerDraft): number | null {
+  const event = d.note?.startsWith("reversal-of:") ? d.note.slice("reversal-of:".length) : undefined;
+  if (!event) return null;
+  const list = index.get(`${d.person}|${event}|${d.subject}`);
+  return list?.length ? list.pop()! : null;
+}
+
+type AgentBlock = Record<string, unknown>;
+interface AuthoredRecord { authors: readonly unknown[]; agent: AgentBlock | null }
+
+const agentBlock = (v: unknown): AgentBlock | null => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as AgentBlock) : null);
+const authored = (data: { authors?: unknown; agent?: unknown }): AuthoredRecord => ({ authors: Array.isArray(data.authors) ? data.authors : [], agent: agentBlock(data.agent) });
+
+/**
+ * The agent declared for the work a settled entry pays for (issue 13342): for a review event, the `agent` block of
+ * the person's review of the subject; otherwise that of the subject's own record, when the person is one of its
+ * authors. Whichever of the two the event does not prefer is the fallback. Null when the person wrote neither (a
+ * follow-up credit goes to the asker) or the record declares no agent. Built on first use: most settlements post
+ * nothing.
+ */
+function agentLookup(repo: RepoContent): (person: number, event: string, subject: string) => AgentBlock | null {
+  let records: Map<string, AuthoredRecord> | undefined;
+  let reviews: Map<string, AuthoredRecord[]> | undefined;
+  const build = () => {
+    records = new Map();
+    reviews = new Map();
+    const addReview = (subject: unknown, data: { authors?: unknown; agent?: unknown }) => {
+      if (typeof subject !== "string") return;
+      const list = reviews!.get(subject);
+      if (list) list.push(authored(data));
+      else reviews!.set(subject, [authored(data)]);
+    };
+    for (const b of repo.findings) {
+      records.set(b.finding.data.id, authored(b.finding.data));
+      for (const r of b.reviews) addReview(b.finding.data.id, r.data);
+    }
+    for (const n of [...repo.nodes, ...repo.graveyard]) if (typeof n.data.id === "string") records.set(n.data.id, authored(n.data));
+    for (const r of repo.reviews) addReview(r.data.subject, r.data);
+  };
+  return (person, event, subject) => {
+    if (!records || !reviews) build();
+    const record = records!.get(subject);
+    const own = record?.authors.includes(person) ? record.agent : null;
+    // The person's latest review of the subject (a later round replaces an earlier one).
+    const review = (reviews!.get(subject) ?? []).findLast((r) => r.authors[0] === person)?.agent ?? null;
+    return event.includes("review-matched") ? (review ?? own) : (own ?? review);
+  };
 }
 
 /**
@@ -137,19 +265,46 @@ function reversalTarget(rows: LedgerRow[], d: LedgerDraft): number | null {
  * order); only `reversal` counts for tiers (ADR 4004 amendment of 2026-12-12).
  */
 export function settleLedger(ctx: Ctx, repo: RepoContent, requestId: string): number {
-  const pp = ctx.policy.points as unknown as PointsPolicy;
-  const desired = desiredLedger(ctx, repo);
-  const rows = all<LedgerRow>(ctx.db, "SELECT seq, person, centipoints, event, subject, policy_version, reverses FROM ledger ORDER BY seq");
-  const posted = postedDrafts(rows).filter(isSettled);
-  let standing: Set<string> | undefined;
-  const stands = (d: LedgerDraft) => (standing ??= standingKeys(ctx, repo)).has(ledgerKey(d));
-  const delta = reconcileLedger(posted, desired, pp.version, { stands });
-  for (const d of delta) {
-    // A take-back must point at the row it reverses, so the next settlement counts it (and never reverses twice).
-    const reverses = isReversalEvent(d.event) ? reversalTarget(rows, d) : null;
-    postLedger(ctx, { person: d.person, centipoints: d.centipoints, event: d.event, subject: d.subject }, "system:settle", requestId, reverses);
-  }
-  return delta.length;
+  return tx(ctx.db, () => {
+    const pp = ctx.policy.points as unknown as PointsPolicy;
+    const desired = desiredLedger(ctx, repo);
+    const rows = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<LedgerRow>`SELECT seq, person, centipoints, event, subject, policy_version, reverses, agent FROM ledger ORDER BY seq`;
+      }),
+    );
+    const posted = postedDrafts(rows).filter(isSettled);
+    const pendingAutoReview = new Set(
+      runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{ object: string }>`SELECT DISTINCT object FROM auto_review_jobs WHERE state IN ('queued', 'dispatched')`;
+        }),
+      ).map((r) => r.object),
+    );
+    const activeDesired = pendingAutoReview.size > 0 ? desired.filter((d) => !pendingAutoReview.has(d.subject)) : desired;
+    const activePosted = pendingAutoReview.size > 0 ? posted.filter((d) => !pendingAutoReview.has(d.subject)) : posted;
+    let standing: Set<string> | undefined;
+    const stands = (d: LedgerDraft) => (standing ??= standingKeys(ctx, repo)).has(ledgerKey(d));
+    const delta = reconcileLedger(activePosted, activeDesired, pp.version, { stands });
+    const agentOf = agentLookup(repo);
+    const bySeq = new Map(rows.map((r) => [r.seq, r]));
+    const revIndex = buildReversalIndex(rows);
+    for (const d of delta) {
+      // A take-back must point at the row it reverses, so the next settlement counts it (and never reverses twice).
+      const reverses = isReversalEvent(d.event) ? takeReversalTarget(revIndex, d) : null;
+      // A take-back carries the agent of the row it takes back; a row from before agents were recorded has none, so
+      // the record on main is asked instead, under the event that was reversed.
+      const reversed = reverses !== null ? bySeq.get(reverses) : undefined;
+      const event = isReversalEvent(d.event) ? (reversed?.event ?? (d.note?.startsWith("reversal-of:") ? d.note.slice("reversal-of:".length) : d.event)) : d.event;
+      const agent = (reversed?.agent ? agentBlock(parseJson<unknown>(reversed.agent, null)) : null) ?? agentOf(d.person, event, d.subject);
+      postLedger(ctx, { person: d.person, centipoints: d.centipoints, event: d.event, subject: d.subject, ...(agent ? { agent } : {}) }, "system:settle", requestId, reverses);
+    }
+    return delta.length;
+  });
 }
 
 /**
@@ -157,6 +312,10 @@ export function settleLedger(ctx: Ctx, repo: RepoContent, requestId: string): nu
  * accepted, the asker(s) who are not among its authors share `follow_up_credit`. Event `follow-up-credit` is not an
  * accepted output for tiers. Reconciled like any finding entry, so a later reversal of the outcome reverses it too.
  * ADR 0039: the same for a question put to the swarm (subject `<ASK>#question`).
+ *
+ * The finding's `task` front matter is author-written, so it alone does not establish where the finding came from.
+ * Credit is paid only when the finding's `lease` names a lease issued for that same task and held by one of the
+ * finding's authors; otherwise any accepted finding could name an unrelated follow-up or question task and pay its asker.
  */
 export function followUpCredit(ctx: Ctx, bundles: FindingBundle[], outcomes: FindingOutcome[], pp: PointsPolicy): LedgerDraft[] {
   const credit = pp.follow_up_credit ?? 0;
@@ -166,8 +325,27 @@ export function followUpCredit(ctx: Ctx, bundles: FindingBundle[], outcomes: Fin
   for (const o of outcomes) {
     if (o.state !== "accepted") continue;
     const f = byId.get(o.id)?.finding.data;
-    if (!f || typeof f.task !== "string") continue;
-    const t = get<{ subject: string | null; subject_authors: string }>(ctx.db, "SELECT subject, subject_authors FROM tasks WHERE id = ? AND synthetic = 1 AND kind = 'lead-research'", f.task);
+    if (!f || typeof f.task !== "string" || typeof f.lease !== "string") continue;
+    const task = f.task;
+    const lease = f.lease;
+    const leaseHolder = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ holder: number }>`SELECT holder FROM leases WHERE id = ${lease} AND task = ${task}`;
+        return rows[0]?.holder;
+      }),
+    );
+    if (leaseHolder === undefined || !(f.authors ?? []).includes(leaseHolder)) continue;
+    const t = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ subject: string | null; subject_authors: string }>`
+          SELECT subject, subject_authors FROM tasks WHERE id = ${task} AND synthetic = 1 AND kind = 'lead-research'`;
+        return rows[0];
+      }),
+    );
     // ADR 0039: a question put to the swarm (`<ASK>#question`) pays its asker the same way. Implementer focus does not.
     if (!t?.subject?.startsWith(FOLLOW_UP_SUBJECT_PREFIX) && !t?.subject?.endsWith(QUESTION_SUFFIX)) continue;
     const authors = new Set(f.authors ?? []);

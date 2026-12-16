@@ -1,7 +1,7 @@
 // ADR 0033: follow-up questions become tasks for others on import; the asker cannot claim them; asker credit.
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { autoTaskFollowUps, DEFAULT_FOLLOW_UP_POLICY, deriveFollowUps, followUpViews, isEnvelope, loadRepo, type DerivedLead, type Policy, type RepoContent } from "@shrincs/checker";
+import { autoTaskFollowUps, DEFAULT_FOLLOW_UP_POLICY, deriveFollowUps, followUpPolicy, followUpViews, isEnvelope, loadPolicy, loadRepo, type DerivedLead, type Policy, type RepoContent } from "@shrincs/checker";
 import { all, get, run } from "../src/db.ts";
 import { eligibleFor, peekFirstTask } from "../src/leases.ts";
 import { callTool } from "../src/mcp/tools.ts";
@@ -15,6 +15,13 @@ function autoTaskOn(): Policy {
   const p = structuredClone(POLICY) as Policy;
   ((p.rates as Record<string, unknown>).follow_ups as Record<string, unknown>).auto_task = true;
   return p;
+}
+
+/** A fulfilled lease on `task` held by `holder`: the provenance follow-up credit requires (settle.ts followUpCredit). */
+function insertLease(db: Parameters<typeof run>[0], id: string, task: string, holder: number): void {
+  const at = "2026-12-10T12:00:00.000Z";
+  run(db, `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+    VALUES (?, ?, 1, ?, 'lead-research', '{}', ?, ?, ?, ?, 'fulfilled', ?)`, id, task, holder, at, at, at, at, at);
 }
 
 function withFollowUp(repo: RepoContent, question: string): RepoContent {
@@ -121,15 +128,19 @@ describe("follow-up auto tasks (ADR 0033)", () => {
     expect(get<{ base_state: string }>(env.ctx.db, "SELECT base_state FROM tasks WHERE id = ?", rows[0]!.id)?.base_state).toBe("done");
   });
 
-  it("repository policy (rates-10) pauses follow-up auto_task and closes existing synthetic follow-up tasks on import", () => {
+  it("pausing follow-up auto_task closes synthetic follow-up tasks, and re-enabling it (rates-13) reopens unanswered ones", () => {
+    expect(followUpPolicy(loadPolicy(REAL_ROOT)).auto_task).toBe(true);
     const env = makeEnv({ root: CONTENT, policy: autoTaskOn() });
     const repo = withFollowUp(loadRepo(CONTENT), "Can a restored signer reuse a stateful counter?");
     importRepo(env.ctx, "r1", "system:import", repo);
     const id = get<{ id: string }>(env.ctx.db, "SELECT id FROM tasks WHERE synthetic = 1 AND subject = 'LEAD-auto-FND-000004-1'")!.id;
     expect(taskRow(env.ctx, id)?.base_state).toBe("open");
-    env.ctx.policy = POLICY;
+    env.ctx.policy = POLICY; // shared test policy keeps auto_task false
     importRepo(env.ctx, "r2", "system:import", repo);
     expect(taskRow(env.ctx, id)?.base_state).toBe("done");
+    env.ctx.policy = autoTaskOn();
+    importRepo(env.ctx, "r3", "system:import", repo);
+    expect(taskRow(env.ctx, id)?.base_state).toBe("open");
   });
 
   it("credits the asker when someone else's accepted finding came from the follow-up task; not an accepted output", () => {
@@ -137,11 +148,13 @@ describe("follow-up auto tasks (ADR 0033)", () => {
     const base = withFollowUp(loadRepo(CONTENT), "Can a restored signer reuse a stateful counter?");
     importRepo(env.ctx, "r1", "system:import", base);
     const task = get<{ id: string }>(env.ctx.db, "SELECT id FROM tasks WHERE synthetic = 1 AND subject = 'LEAD-auto-FND-000004-1'")!.id;
-    // FND-000001 (accepted in the fixture, authors 9000005 and 9000007) was written under the follow-up task.
-    const repo = { ...base, findings: base.findings.map((b) => b.finding.data.id === "FND-000001" ? { ...b, finding: { ...b.finding, data: { ...b.finding.data, task } } } : b) } as RepoContent;
+    // FND-000001 (accepted in the fixture, authors 9000005 and 9000007) was written under the follow-up task, on a
+    // lease its author held for that task.
+    insertLease(env.ctx.db, "LSE-900001", task, 9000005);
+    const repo = { ...base, findings: base.findings.map((b) => b.finding.data.id === "FND-000001" ? { ...b, finding: { ...b.finding, data: { ...b.finding.data, task, lease: "LSE-900001" } } } : b) } as RepoContent;
     importRepo(env.ctx, "r2", "system:import", repo);
     const credit = all<{ person: number; centipoints: number; subject: string }>(env.ctx.db, "SELECT person, centipoints, subject FROM ledger WHERE event = 'follow-up-credit'");
-    expect(credit).toEqual([{ person: ASKER, centipoints: 50, subject: "FND-000001" }]);
+    expect(credit).toEqual([{ person: ASKER, centipoints: 100, subject: "FND-000001" }]);
     expect(importRepo(env.ctx, "r3", "system:import", repo).ledger_posted).toBe(0);
   });
 });

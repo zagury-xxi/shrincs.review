@@ -14,7 +14,7 @@ import Time from "./Time.astro";
 import FollowUpList from "./FollowUpList.astro";
 import PinTable, { type PinRow } from "./PinTable.astro";
 import AutoReviewSection from "./AutoReviewSection.astro";
-import { designationFor, followUps, hrefFor, nodeStatus, taskById, type NodeEntry } from "../lib/data.ts";
+import { designationFor, followUpsOf, hrefFor, isPersonField, nodeStatus, taskById, type NodeEntry } from "../lib/data.ts";
 import { blobUrl, discussionSearchUrl, historyUrl } from "../lib/config.ts";
 import { plural } from "../lib/format.ts";
 import { fieldLabel, fitHeadings, isTimestamp } from "../lib/work.ts";
@@ -38,13 +38,11 @@ const designation = designationFor(node.id);
 // Fields shown elsewhere on the page or structural.
 const SKIP = new Set(["id", "type", "title", "summary", "authors", "agent", "links", "license", "pins", "follow_ups", "created", "updated", "discussion_url", ...headline.map((h) => h.key), ...skip]);
 // Follow-up text is contributor data: shown only through FollowUpList (untrusted container, ADR 0016), never as a raw fact.
-const ownFollowUps = followUps.filter((f) => f.source === node.id);
+const ownFollowUps = followUpsOf(node.id);
 const facts = Object.entries(node.data).filter(([k, v]) => !SKIP.has(k) && v !== null && v !== undefined && v !== "");
 const pins = (Array.isArray(node.data.pins) ? node.data.pins : []) as PinRow[];
 const ID = /^[A-Z]+-[A-Za-z0-9-]+$/;
 const isIdList = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && ID.test(x));
-const isPeopleKey = (k: string) => ["asker", "answerer", "asker_credit", "holder"].includes(k);
-const isPeople = (k: string, v: unknown): v is number | number[] => isPeopleKey(k) && (typeof v === "number" || (Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "number")));
 const isScalar = (x: unknown): x is string | number | boolean => ["string", "number", "boolean"].includes(typeof x);
 const isScalarList = (v: unknown): v is (string | number | boolean)[] => Array.isArray(v) && v.length > 0 && v.every(isScalar);
 // A flat map such as a pin's paths ({ "SHRINCS.md": "<blob id>" }) reads better as rows than as JSON.
@@ -76,9 +74,14 @@ const updated = typeof node.data.updated === "string" ? node.data.updated : "";
   {task && task.holders.length > 0 && (
     <section aria-labelledby="slots-h">
       <h2 id="slots-h">Current leases</h2>
-      <p>{plural(task.holders.length, "slot")} held: {task.holders.map((h, i) => <>{i > 0 && ", "}<Person id={h.id} /> (<span class="mono">{h.lease}</span>)</>)}.</p>
-      <p class="note">Live state from the task API snapshot. See the <a href="/board/">board</a>.</p>
+      <p>{plural(task.holders.length, "slot")} leased: {task.holders.map((h, i) => <>{i > 0 && ", "}<Person id={h.id} /> (<span class="mono">{h.lease}</span>)</>)}.</p>
+      <p class="note">Live state from the task API snapshot. See the <a href={`/board/?task=${encodeURIComponent(node.id)}`}>task board</a>.</p>
     </section>
+  )}
+  {task && task.state === "open" && !["finding-review", "object-review"].includes(task.kind) && (
+    <p class="note">
+      Want your agent to work this task? <a href={`/board/?task=${encodeURIComponent(node.id)}`}>Check live availability and claim {node.id} on the task board →</a>
+    </p>
   )}
 
   <section aria-labelledby="body-h">
@@ -97,7 +100,7 @@ const updated = typeof node.data.updated === "string" ? node.data.updated : "";
         <div>
           <dt>{fieldLabel(k)}</dt>
           <dd>
-            {isPeople(k, v) ? ([] as number[]).concat(v).map((id, i) => <>{i > 0 && ", "}<Person id={id} /></>)
+            {isPersonField(k, v) ? ([] as number[]).concat(v).map((id, i) => <>{i > 0 && ", "}<Person id={id} /></>)
               : isIdList(v) ? v.map((id, i) => <>{i > 0 && ", "}<Ref id={id} /></>)
               : typeof v === "string" && ID.test(v) && hrefFor(v) ? <Ref id={v} />
               : isTimestamp(v) ? <Time iso={v} />

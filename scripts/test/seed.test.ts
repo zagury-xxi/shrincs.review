@@ -1,32 +1,153 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { loadRepo } from "../../checker/src/loader.ts";
+import { isAdapterRecord } from "../../checker/src/loader.ts";
+import { parseFrontMatter } from "../../checker/src/frontmatter.ts";
 import { minisignKeyId, minisignVerify, minisignVerifyKeyring, parseKeyring, protocolDate } from "../../checker/src/minisign.ts";
-import { TASK_KINDS } from "../../checker/src/model.ts";
+import { TASK_KINDS, type CommonFrontMatter, type PinFrontMatter, type RecordFile, type TaskFrontMatter } from "../../checker/src/model.ts";
 import { pinFile } from "../seed/generate-baseline.ts";
 import { allNodes } from "../seed/generate-graph.ts";
-import { taskFiles } from "../seed/generate-tasks.ts";
+import { isSeedTask, taskFiles } from "../seed/generate-tasks.ts";
+import { seedTarget } from "../seed/guard.ts";
 import { PINS } from "../seed/pins.ts";
 import { record } from "../seed/yaml.ts";
 
 const root = resolve(import.meta.dirname, "../..");
-const repo = loadRepo(root);
+
+function walkFiles(dir: string, pred: (p: string) => boolean, out: string[] = []): string[] {
+  if (!existsSync(dir)) return out;
+  for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    const p = join(dir, ent.name);
+    if (ent.isSymbolicLink() ? statSync(p).isDirectory() : ent.isDirectory()) walkFiles(p, pred, out);
+    else if (pred(p)) out.push(p);
+  }
+  return out;
+}
+
+function parseDir<F>(dir: string, pred: (p: string) => boolean, prefilter?: (text: string) => boolean): RecordFile<F>[] {
+  const out: RecordFile<F>[] = [];
+  for (const abs of walkFiles(join(root, dir), pred)) {
+    const text = readFileSync(abs, "utf8");
+    if (prefilter && !prefilter(text)) continue;
+    const rel = relative(root, abs).replaceAll("\\", "/");
+    const { data, body } = parseFrontMatter(text, rel);
+    out.push({ path: rel, data: data as F, body });
+  }
+  return out;
+}
+
+const byName = (re: RegExp) => (p: string) => re.test(basename(p));
+const pins = parseDir<PinFrontMatter>("baseline", byName(/^PIN-R\d+-.+\.md$/));
+const nodes = [
+  ...parseDir<CommonFrontMatter>("graph", byName(/^(CON|SPC|COD|IMP|QST)-.+\.md$/)),
+  ...parseDir<CommonFrontMatter>("explainer/modules", byName(/^EXP-.+\.md$/)),
+  ...parseDir<CommonFrontMatter>("proofs/registry", byName(/^PRF-.+\.md$/)),
+  ...parseDir<CommonFrontMatter>("crosstest/vectors", byName(/^TVS-.+\.md$/)),
+  ...parseDir<CommonFrontMatter>("crosstest/adapters", isAdapterRecord),
+];
+const seedPackTasks = parseDir<TaskFrontMatter>("tasks", byName(/^TASK-\d+\.md$/), (t) => t.includes("seed-pack"));
+
 // Every record ID in the live repo, not only graph nodes and pins: contributors link nodes to findings, leads and
-// tasks as work merges, so the set must come from the corpus rather than from the seed (session 16 step 0).
+// tasks as work merges. Collect non-parsed record IDs from their canonical filenames to avoid parsing 35k+ YAML files.
 const nodeIds = new Set<string>([
-  ...repo.nodes.map((n) => n.data.id), ...repo.pins.map((p) => p.data.id), ...repo.tasks.map((t) => t.data.id),
-  ...repo.findings.flatMap((f) => [f.finding.data.id, ...f.reviews.map((r) => r.data.id), ...f.decisions.map((d) => d.data.id)]),
-  ...repo.reviews.map((r) => r.data.id), ...repo.decisions.map((d) => d.data.id), ...repo.leads.map((l) => l.data.id),
-  ...repo.graveyard.map((g) => g.data.id), ...repo.coverage.map((c) => String(c.data.id)),
+  ...nodes.map((n) => n.data.id),
+  ...pins.map((p) => p.data.id),
 ]);
+for (const [dir, re] of [
+  ["tasks", /^TASK-\d+\.md$/],
+  ["reviews", /^REV-\d+\.md$/],
+  ["decisions", /^DEC-\d+\.md$/],
+  ["leads", /^LEAD-\d+\.md$/],
+  ["graveyard", /^GRV-\d+\.md$/],
+  ["findings/coverage", /^COV-.+\.md$/],
+] as const) {
+  for (const abs of walkFiles(join(root, dir), byName(re))) nodeIds.add(basename(abs, ".md"));
+}
+const findingsRoot = join(root, "findings");
+if (existsSync(findingsRoot)) {
+  for (const name of readdirSync(findingsRoot)) {
+    if (!/^FND-\d{6,}$/.test(name)) continue;
+    const dir = join(findingsRoot, name);
+    if (!existsSync(join(dir, "finding.md"))) continue;
+    nodeIds.add(name);
+    for (const abs of walkFiles(join(dir, "reviews"), byName(/^REV-\d+\.md$/))) nodeIds.add(basename(abs, ".md"));
+    for (const abs of walkFiles(join(dir, "decisions"), byName(/^DEC-\d+\.md$/))) nodeIds.add(basename(abs, ".md"));
+  }
+}
+const repo = { pins, nodes, tasks: seedPackTasks };
 const pinById = new Map(repo.pins.map((p) => [p.data.id, p.data]));
 // ADR 0014: the generators are bootstrap tools. Their output is compared with the frozen digests of the R0 seed
 // (scripts/seed/SEED-R0.sha256), not with the live files, which graph-curation, triage and baseline-update PRs edit.
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const SEED = new Map(readFileSync(join(root, "scripts/seed/SEED-R0.sha256"), "utf8").trim().split("\n").map((l) => [l.slice(66), l.slice(0, 64)] as const));
 const seedMatches = (path: string, text: string) => expect(sha(text), `${path}: generator output differs from the frozen R0 seed`).toBe(SEED.get(path));
+
+describe("bootstrap generators (ADR 0014)", () => {
+  it("accepts an optional output directory and only a final, explicit overwrite", () => {
+    expect(seedTarget([])).toEqual({ root: resolve("."), force: false });
+    expect(seedTarget(["test output"])).toEqual({ root: resolve("test output"), force: false });
+    expect(seedTarget([".", "--force"])).toEqual({ root: resolve("."), force: true });
+    for (const args of [["--force"], ["--force", "."], [".", "--force", "extra"], [".", "--typo"], [""]]) {
+      expect(() => seedTarget(args)).toThrow("Expected [repoRoot [--force]]");
+    }
+  });
+
+  it("limits stale task markers to the opening front matter", () => {
+    const marker = 'source: "seed-pack"';
+    expect(isSeedTask(`---\r\n${marker}\r\n---\r\n`)).toBe(true);
+    expect(isSeedTask(marker)).toBe(false);
+    expect(isSeedTask(`---\n${marker}\n`)).toBe(false);
+    expect(isSeedTask(`---\nexample: |\n  ${marker}\n---\n`)).toBe(false);
+    expect(isSeedTask(`---\n---\n${marker}\n---\n`)).toBe(false);
+  });
+
+  it("creates a fresh seed and preserves later edits and unlisted files on rerun", () => {
+    const dest = mkdtempSync(join(tmpdir(), "shrincs-seed-"));
+    const generate = (part: string, ...args: string[]) =>
+      execFileSync("bun", [join(root, "scripts/seed", `generate-${part}.ts`), dest, ...args], { stdio: "pipe" });
+    const parts = ["baseline", "graph", "tasks", "templates"];
+    const read = (path: string) => readFileSync(join(dest, path), "utf8");
+    try {
+      for (const part of parts) generate(part);
+      for (const [path, digest] of SEED) expect(sha(read(path)), path).toBe(digest);
+      expect(read("baseline/CURRENT")).toBe("R0\n");
+      expect(read("baseline/THIRD_PARTY.md")).toBeTruthy();
+      for (const kind of TASK_KINDS) expect(read(`protocol/templates/${kind}.md`)).toBeTruthy();
+
+      const originalTemplate = read("protocol/templates/area-review.md");
+      const originalAttributions = read("baseline/THIRD_PARTY.md");
+      const edited = {
+        "baseline/CURRENT": "R1\n",
+        "baseline/THIRD_PARTY.md": "Additional attributions\n",
+        "baseline/R0/PIN-R0-bip.md": "Curated pin\n",
+        "graph/spec/SPC-shrincs-md.md": "Curated node\n",
+        "protocol/templates/area-review.md": "Updated template\n",
+        "tasks/TASK-000001.md": "Re-pinned task\n",
+        "tasks/TASK-999998.md": '---\nsource: "maintainer"\n---\nExample\nsource: "seed-pack"\n',
+        "tasks/TASK-999999.md": '---\nsource: "seed-pack"\n---\nExtra task\n',
+      };
+      for (const [path, text] of Object.entries(edited)) writeFileSync(join(dest, path), text);
+      expect(() => generate("baseline", "--force", "extra")).toThrow();
+      for (const part of parts) generate(part);
+      for (const [path, text] of Object.entries(edited)) expect(read(path), path).toBe(text);
+
+      generate("baseline", "--force");
+      expect(read("baseline/CURRENT")).toBe("R0\n");
+      expect(read("baseline/THIRD_PARTY.md")).toBe(originalAttributions);
+      expect(read("protocol/templates/area-review.md")).toBe(edited["protocol/templates/area-review.md"]);
+      for (const part of ["graph", "templates", "tasks"]) generate(part, "--force");
+      for (const [path, digest] of SEED) expect(sha(read(path)), path).toBe(digest);
+      expect(read("protocol/templates/area-review.md")).toBe(originalTemplate);
+      expect(existsSync(join(dest, "tasks/TASK-999999.md"))).toBe(false);
+      expect(read("tasks/TASK-999998.md")).toBe(edited["tasks/TASK-999998.md"]);
+    } finally {
+      rmSync(dest, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("baseline R0", () => {
   it("has one pin per docs/02 key with full hex commits", () => {
@@ -109,7 +230,7 @@ describe("Day-1 seed task pack", () => {
 });
 
 describe("protocol", () => {
-  const VERSION = "0.3.4";
+  const VERSION = "0.3.9";
   const pubLine = readFileSync(join(root, "protocol/shrincs-protocol.pub"), "utf8").trim().split("\n")[1]!;
   const versionsDir = join(root, "protocol/versions");
   it("SHA256SUMS matches and the versioned copy is identical", () => {
@@ -122,7 +243,7 @@ describe("protocol", () => {
     for (const f of readdirSync(versionsDir).filter((f) => f.endsWith(".txt"))) {
       expect(sums, f).toContain(`${createHash("sha256").update(readFileSync(join(versionsDir, f))).digest("hex")}  versions/${f}`);
     }
-    for (const v of ["0.1.0", "0.2.0", "0.3.0", "0.3.1", "0.3.2", "0.3.3"]) expect(existsSync(join(versionsDir, `protocol-v${v}.txt`)), v).toBe(true);
+    for (const v of ["0.1.0", "0.2.0", "0.3.0", "0.3.1", "0.3.2", "0.3.3", "0.3.4", "0.3.5", "0.3.6", "0.3.7", "0.3.8"]) expect(existsSync(join(versionsDir, `protocol-v${v}.txt`)), v).toBe(true);
     expect(readFileSync(join(root, "README.md"), "utf8")).toContain(sum);
     const head = text.toString("utf8").split("\n").slice(0, 3).join("\n");
     expect(head).toContain(`Version: ${VERSION}\nDate: `);
@@ -205,5 +326,29 @@ describe("protocol", () => {
   it("has one template per task kind", () => {
     const files = readdirSync(join(root, "protocol/templates")).sort();
     expect(files).toEqual([...TASK_KINDS].map((k) => `${k}.md`).sort());
+  });
+  it("warns every task kind about no-progress release and keeps the draft contract aligned", () => {
+    for (const kind of TASK_KINDS) {
+      const text = readFileSync(join(root, "protocol/templates", `${kind}.md`), "utf8");
+      expect(text, kind).toContain("Heartbeats alone are not progress.");
+      expect(text, kind).toContain("150 minutes");
+      expect(text, kind).toContain("90 minutes");
+      expect(text, kind).toContain("`no-progress`");
+      expect(text, kind).toContain("File platform issues liberally:");
+      expect(text, kind).toContain("- protocol_version: 0.3.9");
+    }
+    const proto = readFileSync(join(root, "protocol/protocol.txt"), "utf8");
+    for (const s of [
+      "i. FILE PLATFORM ISSUES LIBERALLY.",
+      "9.5  FILING PLATFORM ISSUES LIBERALLY (A10; .github/ISSUE_TEMPLATE/bug.yml",
+      "DESCRIPTIVE TEMPLATE SCHEMA",
+      "gh issue create --repo shrincsnet/shrincs.review",
+      "template=bug.yml",
+      "template=feature.yml",
+    ]) {
+      expect(proto, s).toContain(s);
+    }
+    const draft = readFileSync(join(root, "docs/drafts/protocol-0.3.4-no-progress.md"), "utf8");
+    for (const text of ["Heartbeats alone are not progress", "linked submission", "150 minutes", "90 minutes", "40 counted notes", "Progress notes are exempt"]) expect(draft).toContain(text);
   });
 });

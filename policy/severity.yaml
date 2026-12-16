@@ -1,4 +1,4 @@
-version: severity-1
+version: severity-2
 levels: [informational, low, medium, high, critical]
 definitions:
   critical: "A core security property (unforgeability or key secrecy) fails under the stated model with conditions an adversary can meet in a realistic Bitcoin deployment."
@@ -6,6 +6,8 @@ definitions:
   medium: "A measurable loss of security margin that keeps the property intact; a spec ambiguity or discrepancy that can plausibly make independent implementations disagree on validity; a misuse hazard the spec does not guard against."
   low: "A deviation with no plausible path to a broken property; defence-in-depth suggestions; edge-case non-interoperability with no security effect."
   informational: "Clarity, documentation, test coverage or style. No known effect on any property."
+# Priority launch focus areas (non-exhaustive: valid findings of any finding_type and level informational..critical on
+# pinned SHRINCS specifications, proofs and in-scope baseline implementations are in scope unless excluded by out_of_scope).
 in_launch_scope:
   - id: bitcoin-state-reuse
     range: [medium, critical]
@@ -13,6 +15,12 @@ in_launch_scope:
   - id: checksigmux
     range: [medium, critical]
     summary: "CHECKSIGMUX (0xc2) integration: worst-case SHA-256 compressions on invalid witnesses, ctx sighash binding, P2TR quantum key-path exposure."
+  - id: p2p-propagation-resource-dos
+    range: [medium, critical]
+    summary: "Bitcoin Core P2P witness/transaction relay, compact-block reconstruction and block propagation under 548–5,778 byte SHRINCS witnesses, network resource monitoring, and CPU/RAM/bandwidth/sigcache exhaustion."
+  - id: core-reference-wallet-resilience
+    range: [medium, critical]
+    summary: "Bitcoin Core reference wallet and core signing library resilience: crash/backup/reorg stateful FXMSS counter safety, descriptor/PSBT signing state invariants, and stateless fallback recovery."
   - id: pq-reduction-buff
     range: [medium, high]
     summary: "Classical-ROM-only reductions for post-quantum claims and 128-bit root / 64-bit birthday BUFF failures."

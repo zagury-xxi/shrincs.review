@@ -7,7 +7,7 @@ import { buildAutoReviewPrompt } from "@shrincs/checker";
 import { autoReviewDeliveryKey, deriveFinding, deriveNodeStatus, isProofRelated, loadRepo, parseAutoReviewOutput, requireFinalAutoReviewFromSnapshot, type AutoReviewJob, type RecordFile, type ReviewFrontMatter } from "@shrincs/checker";
 import { AUTO_REVIEW_LIMITS, applyResult, autoReviewStatus, backfill, confirmDesignation, dispatch, dispatchReviews, failedWithoutUsage, proverVerified, resettleForTest, retryFailed, spend, type AutoReviewRuntime } from "../src/autoreview.ts";
 import { allAudit } from "../src/audit.ts";
-import { all, get, openDb } from "../src/db.ts";
+import { all, get, openDb, run } from "../src/db.ts";
 import { makeCtx } from "../src/context.ts";
 import { buildSnapshot, rebuildFromAudit } from "../src/snapshot.ts";
 import { deriveCtx, importRepo } from "../src/tasks.ts";
@@ -284,20 +284,42 @@ describe("auto-review provider rejection and retry (session 23)", () => {
     { $metadata: { httpStatusCode: 403, attempts: 1 } },
     { name: "TooManyRequestsException", $metadata: { httpStatusCode: 429, attempts: 2 } },
   ])("does not retry a possibly accepted Event: %j", async (details) => {
+    await expectUncertainInvoke(Object.assign(new Error("connection failed after 400 ms (413 bytes)"), details));
+  });
+
+  it("holds the reservation for a null-prototype invoke rejection without coercing it", async () => {
+    await expectUncertainInvoke(Object.create(null));
+    let coerced = false;
+    await expectUncertainInvoke({ toString() { coerced = true; return "service busy"; } });
+    expect(coerced).toBe(false);
+  });
+
+  it.each(["name", "message", "$metadata", "httpStatusCode"])("holds the reservation for an unreadable invoke rejection: %s", async (field) => {
+    const error = Object.assign(new Error("service busy"), { $metadata: {} });
+    Object.defineProperty(field === "httpStatusCode" ? error.$metadata : error, field, {
+      enumerable: false,
+      get() { throw new Error("private detail"); },
+    });
+    await expectUncertainInvoke(error);
+  });
+
+  async function expectUncertainInvoke(rejection: unknown) {
     const s = setup();
     const { ctx } = s.env;
     ctx.autoReview!.invoke = async (_, job) => {
       s.jobs.push(job);
-      throw Object.assign(new Error("connection failed after 400 ms (413 bytes)"), details);
+      throw rejection;
     };
     const [job] = await queueAndDispatch(s, "finding");
     await dispatch(ctx);
     expect(s.jobs).toHaveLength(1);
     expect(s.lines).toEqual([`ALERT auto-review-failed ${JSON.stringify({ job: job!.job_id, object: job!.object, stage: "invoke", kind: "uncertain" })}`]);
     expect(jobRow(s.env, job!.job_id)).toMatchObject({ state: "dispatched", reserved_micros: 2_000_000 });
-    applyResult(ctx, { job_id: job!.job_id, ok: false, cost_micros: 87 }, "late");
+    const result = { job_id: job!.job_id, ok: false, cost_micros: 87 };
+    applyResult(ctx, result, "late");
+    expect(applyResult(ctx, result, "duplicate")).toMatchObject({ ignored: true });
     expect(spend(ctx).day_micros).toBe(87);
-  });
+  }
 
   it.each([
     { name: "TooManyRequestsException" }, { $metadata: { httpStatusCode: 429 } }, { code: "ECONNREFUSED" },
@@ -463,7 +485,7 @@ describe("auto-review provider rejection and retry (session 23)", () => {
     expect(autoReviewDeliveryKey({ job_id: "ARJ-1" })).toBe("auto-review-ARJ-1");
   });
 
-  it("a job left dispatched past the timeout is failed, books its reservation as spent, and can be retried (issue 310)", async () => {
+  it("a job left dispatched past the timeout auto-retries once (queued), then fails on a second timeout and can still be retried (issue 310)", async () => {
     const s = setup();
     const [job] = await queueAndDispatch(s, "finding");
     expect(spend(s.env.ctx).day_micros).toBeGreaterThanOrEqual(2_000_000);
@@ -471,12 +493,20 @@ describe("auto-review provider rejection and retry (session 23)", () => {
     s.env.clock.advance(19 * 60_000);
     expect((await dispatch(s.env.ctx)).timed_out).not.toContain(job!.job_id);
     s.env.clock.advance(2 * 60_000);
-    expect((await dispatch(s.env.ctx)).timed_out).toContain(job!.job_id);
-    // The cost of an attempt that never reported is unknown, so its whole reservation is booked: spend does not move.
-    expect(jobRow(s.env, job!.job_id)).toMatchObject({ state: "auto-review-failed", actual_micros: 2_000_000, error: "no result before the dispatch timeout" });
+    const firstTimeout = await dispatch(s.env.ctx);
+    expect(firstTimeout.timed_out).toContain(job!.job_id);
+    // First dispatch-timeout (transient restart/freeze): booked reservation, reset to queued once instead of stranded.
+    expect(jobRow(s.env, job!.job_id)).toMatchObject({ state: "queued", actual_micros: 2_000_000, error: "no result before the dispatch timeout" });
     expect(spend(s.env.ctx).day_micros).toBe(before);
-    // A late result for the timed-out attempt is ignored, not applied.
+    // A late result for the timed-out attempt is ignored while queued.
     expect(applyResult(s.env.ctx, { job_id: job!.job_id, ok: false, error: "late", cost_micros: 1 }, "t")).toMatchObject({ ignored: true });
+    // Next dispatch picks up the auto-retried queued job automatically.
+    expect((await dispatch(s.env.ctx)).dispatched).toContain(job!.job_id);
+    // A second dispatch timeout marks it auto-review-failed rather than looping forever.
+    s.env.clock.advance(21 * 60_000);
+    expect((await dispatch(s.env.ctx)).timed_out).toContain(job!.job_id);
+    expect(jobRow(s.env, job!.job_id)).toMatchObject({ state: "auto-review-failed", actual_micros: 4_000_000, error: "no result before the dispatch timeout" });
+    expect(applyResult(s.env.ctx, { job_id: job!.job_id, ok: false, error: "late-2", cost_micros: 1 }, "t")).toMatchObject({ ignored: true });
     expect(retryFailed(s.env.ctx, { object: job!.object }, "operator:test", "r1").retried.map((r) => r.job)).toEqual([job!.job_id]);
     expect((await dispatch(s.env.ctx)).dispatched).toContain(job!.job_id);
   });
@@ -487,7 +517,8 @@ describe("auto-review provider rejection and retry (session 23)", () => {
     expect(autoReviewStatus(s.env.ctx)).toMatchObject({ enabled: true, model: "us.anthropic.claude-opus-5-5", function_name: "test-auto-reviewer" });
     delete s.env.ctx.autoReview;
     expect(autoReviewStatus(s.env.ctx)).toMatchObject({ enabled: false, model: null });
-    expect(autoReviewStatus(s.env.ctx, { AUTO_REVIEW_FUNCTION_NAME: "p-auto-reviewer" })).toMatchObject({ enabled: true, model: "us.anthropic.claude-opus-5-5", function_name: "p-auto-reviewer" });
+    expect(autoReviewStatus(s.env.ctx, { AUTO_REVIEW_FUNCTION_NAME: "p-auto-reviewer" })).toMatchObject({ enabled: true, model: "global.amazon.ergo-1.0,global.xai.grok-4.7,global.moonshotai.kimi-k3.1", function_name: "p-auto-reviewer" });
+    expect(autoReviewStatus(s.env.ctx, { AUTO_REVIEW_FUNCTION_NAME: "p-auto-reviewer", AUTO_REVIEW_MODELS: "m1,m2" })).toMatchObject({ enabled: true, model: "m1,m2", function_name: "p-auto-reviewer" });
     expect(autoReviewStatus(s.env.ctx, { AUTO_REVIEW_FUNCTION_NAME: "p-auto-reviewer", AUTO_REVIEW: "0" })).toMatchObject({ enabled: false, model: null });
     s.env.ctx.autoReview = rt;
   });
@@ -505,6 +536,46 @@ describe("auto-review rebuild replay", () => {
     rebuildFromAudit(ctx2, entries);
     const d = get<{ verdict: string; severity: string; confirmed_by: string }>(ctx2.db, "SELECT verdict, severity, confirmed_by FROM designations WHERE object = 'FND-000004'");
     expect(d).toEqual({ verdict: "valid", severity: "critical", confirmed_by: "operator:test" });
+  });
+});
+
+describe("a maintainer's confirmation and a later automatic review", () => {
+  const confirmation = (db: Parameters<typeof get>[0]) => get<{ severity: string; confirmed_by: string | null; confirmed_at: string | null }>(db, "SELECT severity, confirmed_by, confirmed_at FROM designations WHERE object = 'FND-000004'");
+  /** The item is reviewed again (in production a new job for a changed content hash; here the same job, dispatched again). */
+  const reviewAgain = async (s: ReturnType<typeof setup>, job: AutoReviewJob, severity: string) => {
+    run(s.env.ctx.db, "UPDATE auto_review_jobs SET state = 'dispatched' WHERE id = ?", job.job_id);
+    await runJob(s.env, job, [verdict(job, { severity, confidence: 0.9 })]);
+  };
+  const rebuilt = (s: ReturnType<typeof setup>) => {
+    const ctx2 = makeCtx({ db: openDb(":memory:"), clock: s.env.clock, github: s.env.gh, repoRoot: FIXTURE, config: s.env.ctx.config, secrets: s.env.ctx.secrets, policy: s.env.ctx.policy, random: () => 0 });
+    rebuildFromAudit(ctx2, allAudit(s.env.ctx.db));
+    return ctx2.db;
+  };
+
+  it("keeps the confirmation when the new review reaches the same verdict and severity, live and after a rebuild", async () => {
+    const s = setup();
+    const [job] = await queueAndDispatch(s, "finding");
+    await runJob(s.env, job!, [verdict(job!, { severity: "high" })]);
+    confirmDesignation(s.env.ctx, "FND-000004", "operator:test", "checked by hand", "c");
+    const before = confirmation(s.env.ctx.db)!;
+    expect(before.confirmed_by).toBe("operator:test");
+    await reviewAgain(s, job!, "high");
+    expect(get<{ confidence: number }>(s.env.ctx.db, "SELECT confidence FROM designations WHERE object = 'FND-000004'")!.confidence).toBe(0.9);
+    expect(confirmation(s.env.ctx.db)).toEqual(before);
+    expect(outcome(s.env).state).toBe("accepted");
+    expect(confirmation(rebuilt(s))).toEqual(before);
+  });
+
+  it("drops the confirmation when the new review changes the severity, live and after a rebuild", async () => {
+    const s = setup();
+    const [job] = await queueAndDispatch(s, "finding");
+    await runJob(s.env, job!, [verdict(job!, { severity: "high" })]);
+    confirmDesignation(s.env.ctx, "FND-000004", "operator:test", "checked by hand", "c");
+    await reviewAgain(s, job!, "critical");
+    const dropped = { severity: "critical", confirmed_by: null, confirmed_at: null };
+    expect(confirmation(s.env.ctx.db)).toEqual(dropped);
+    expect(outcome(s.env).state).toBe("in-review");
+    expect(confirmation(rebuilt(s))).toEqual(dropped);
   });
 });
 
@@ -626,5 +697,145 @@ describe("two-stage cumulative swarm + Claude review & scaling guards (2026-12-1
     expect(res.dispatched.length).toBeGreaterThanOrEqual(1);
     const failed = all<{ state: string }>(s2.env.ctx.db, "SELECT state FROM auto_review_jobs WHERE state = 'auto-review-failed'");
     expect(failed).toHaveLength(1);
+  });
+
+  it("freezes settlement for a previously invalid-designated finding while a re-queued auto-review job is pending", async () => {
+    const s = setup(undefined, { minSwarm: 2 });
+    const repo = s.env.ctx.repo!;
+    const bundle = repo.findings.find((b) => b.finding.data.id === "FND-000004")!;
+    const base = bundle.reviews[0]!;
+    // Add a 2nd swarm review so FND-000004 reaches auto_review_min_swarm_reviews (2) and gets designated invalid.
+    const secondReview: RecordFile<ReviewFrontMatter> = {
+      ...base,
+      path: base.path.replace("REV-000007", "REV-000902"),
+      body: "Second independent swarm review.",
+      data: { ...base.data, id: "REV-000902", authors: [9000003], lease: "LSE-000902", created: "2026-12-02", updated: "2026-12-02" },
+    };
+    bundle.reviews = [...bundle.reviews, secondReview];
+    importRepo(s.env.ctx, "import-2", "system:import", repo);
+    await dispatch(s.env.ctx);
+    const job1 = s.jobs.find((j) => j.object === "FND-000004")!;
+    expect(job1).toBeDefined();
+    await runJob(s.env, job1, [verdict(job1, { verdict: "invalid", severity: null })]);
+    expect(outcome(s.env).state).toBe("refuted");
+
+    const ledgerRows = () =>
+      all<{ seq: number; person: number; centipoints: number; event: string; subject: string }>(
+        s.env.ctx.db,
+        "SELECT seq, person, centipoints, event, subject FROM ledger WHERE subject = 'FND-000004' ORDER BY seq",
+      );
+    const before = ledgerRows();
+    expect(before.length).toBeGreaterThan(0);
+
+    // Import a new supporting review onto the previously invalid-designated finding.
+    const inWindow = new Date(Date.parse(designationAt(s.env)) + 2 * 86_400_000).toISOString().slice(0, 10);
+    const newReviewer = 9000001;
+    const thirdReview: RecordFile<ReviewFrontMatter> = {
+      ...base,
+      path: base.path.replace("REV-000007", "REV-000901"),
+      data: {
+        ...base.data,
+        id: "REV-000901",
+        authors: [newReviewer],
+        lease: "LSE-000901",
+        created: inWindow,
+        updated: inWindow,
+      },
+    };
+    bundle.reviews = [...bundle.reviews, thirdReview];
+
+    importRepo(s.env.ctx, "new-review-import", "system:import", repo);
+
+    // A new auto-review job must be queued for FND-000004 before settlement runs.
+    const queuedJobs = all<{ id: string; state: string }>(
+      s.env.ctx.db,
+      "SELECT id, state FROM auto_review_jobs WHERE object = 'FND-000004' AND state = 'queued'",
+    );
+    expect(queuedJobs).toHaveLength(1);
+
+    // Zero new review-mismatched or reversal rows may be emitted while the job is queued.
+    const afterImport = ledgerRows();
+    expect(afterImport).toEqual(before);
+    expect(afterImport.filter((r) => r.person === newReviewer && r.event === "review-mismatched")).toEqual([]);
+    expect(afterImport.filter((r) => r.event === "reversal")).toEqual([]);
+
+    // Dispatching the job keeps settlement frozen while the job is in-flight ('dispatched').
+    await dispatch(s.env.ctx);
+    const dispatchedJobs = all<{ id: string; state: string }>(
+      s.env.ctx.db,
+      "SELECT id, state FROM auto_review_jobs WHERE object = 'FND-000004' AND state = 'dispatched'",
+    );
+    expect(dispatchedJobs).toHaveLength(1);
+    expect(confirmOrResettle(s.env)).toBe(0);
+    expect(ledgerRows()).toEqual(before);
+
+    // Once applyResult completes with a new valid designation, settlement unfreezes and posts cleanly.
+    const job2 = s.jobs.find((j) => j.job_id === dispatchedJobs[0]!.id)!;
+    expect(job2).toBeDefined();
+    await runJob(s.env, job2, [verdict(job2, { verdict: "valid", severity: "medium" })]);
+    expect(outcome(s.env).state).toBe("accepted");
+    const afterApply = ledgerRows();
+    expect(afterApply.length).toBeGreaterThan(before.length);
+    // The new supporting reviewer was never penalized with review-mismatched and is now rewarded.
+    expect(afterApply.filter((r) => r.person === newReviewer && r.event === "review-mismatched")).toEqual([]);
+    expect(afterApply.some((r) => r.person === newReviewer && r.centipoints > 0)).toBe(true);
+  });
+
+  it("deduplicates exact (pin, path, lines) in citationsFor and applies multi-range same-file panel results (issue #37182)", async () => {
+    const s = setup();
+    const finding = s.env.ctx.repo!.findings.find((b) => b.finding.data.id === "FND-000004")!.finding;
+    const basePin = finding.data.pins![0]!;
+    // Add duplicate exact entries plus multiple distinct line ranges in the same file (like FND-009408).
+    finding.data = {
+      ...finding.data,
+      pins: [
+        { pin: basePin.pin, path: basePin.path, lines: "10-20" },
+        { pin: basePin.pin, path: basePin.path, lines: "10-20" }, // exact duplicate -> deduplicated
+        { pin: basePin.pin, path: basePin.path, lines: "50-60" }, // second distinct range in same file
+        { pin: basePin.pin, path: "other.md", lines: "1-5" },
+      ],
+    };
+    const [job] = await queueAndDispatch(s, "finding");
+    expect(job!.citations).toHaveLength(3);
+    expect(job!.citations.map((c) => `${c.path}:${c.lines ?? ""}`)).toEqual([
+      `${basePin.path}:10-20`,
+      `${basePin.path}:50-60`,
+      "other.md:1-5",
+    ]);
+
+    // Panel: both voters judge each distinct range in the same file plus other.md.
+    const m1 = stub([JSON.stringify({
+      verdict: "valid", severity: "medium", confidence: 0.85, duplicate_of: null,
+      reasoning: "Verified all ranges.",
+      citations: [
+        { pin: basePin.pin, path: basePin.path, lines: "10-20", check: "supports" },
+        { pin: basePin.pin, path: basePin.path, lines: "50-60", check: "supports" },
+        { pin: basePin.pin, path: "other.md", lines: "1-5", check: "supports" },
+      ],
+    })]);
+    const m2 = stub([JSON.stringify({
+      verdict: "valid", severity: "medium", confidence: 0.8, duplicate_of: null,
+      reasoning: "Verified all ranges independently.",
+      citations: [
+        { pin: basePin.pin, path: basePin.path, lines: "10-20", check: "supports" },
+        { pin: basePin.pin, path: basePin.path, lines: "50-60", check: "supports" },
+        { pin: basePin.pin, path: "other.md", lines: "1-5", check: "supports" },
+      ],
+    })]);
+    const events: Record<string, unknown>[] = [];
+    await handle(job!, {
+      panel: [
+        { provider: { ...m1, model: "global.amazon.ergo-1.0" }, price: PRICE },
+        { provider: { ...m2, model: "global.xai.grok-4.7" }, price: PRICE },
+      ],
+      fetchText: async () => "line\n".repeat(100),
+      report: async (ev) => void events.push(ev),
+      log: () => {},
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0]!.ok).toBe(true);
+    const applied = applyResult(s.env.ctx, events[0]!, "multi-range-test");
+    expect(applied).toMatchObject({ state: "done", object: "FND-000004", verdict: "valid" });
+    expect(outcome(s.env).state).toBe("accepted");
   });
 });

@@ -22,6 +22,7 @@ export const HTTP_STATUS: Record<ErrorCategory, number> = {
 };
 
 export class ApiError extends Error {
+  public alternatives?: ReadonlyArray<Record<string, unknown>>;
   constructor(
     public readonly category: ErrorCategory,
     public readonly reason?: string,
@@ -30,10 +31,25 @@ export class ApiError extends Error {
   ) {
     super(reason ? `${category}: ${reason}` : category);
   }
-  toJSON(): { error: ErrorCategory; reason?: string; retry_after?: number } {
-    const out: { error: ErrorCategory; reason?: string; retry_after?: number } = { error: this.category };
+  withAlternatives(alts: ReadonlyArray<Record<string, unknown>>): this {
+    if (alts.length > 0) this.alternatives = alts;
+    return this;
+  }
+  toJSON(): {
+    error: ErrorCategory;
+    reason?: string;
+    retry_after?: number;
+    alternatives?: ReadonlyArray<Record<string, unknown>>;
+  } {
+    const out: {
+      error: ErrorCategory;
+      reason?: string;
+      retry_after?: number;
+      alternatives?: ReadonlyArray<Record<string, unknown>>;
+    } = { error: this.category };
     if (this.reason !== undefined) out.reason = this.reason;
     if (this.retryAfter !== undefined) out.retry_after = this.retryAfter;
+    if (this.alternatives !== undefined && this.alternatives.length > 0) out.alternatives = this.alternatives;
     return out;
   }
 }
@@ -96,7 +112,7 @@ export function parseJson<T>(s: string | null | undefined, fallback: T): T {
   }
 }
 
-export const TIER_RANK: Record<string, number> = { T0: 0, T1: 1, T2: 2, T3: 3 };
+export const TIER_RANK: Record<string, number> = { T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5 };
 export const SEV_RANK: Record<string, number> = { informational: 0, low: 1, medium: 2, high: 3, critical: 4 };
 
 export function isStringArray(v: unknown): v is string[] {

@@ -1,18 +1,22 @@
 // Task import from the repo (REQ-301) and synthesis of review slots / unsolicited-finding (REQ-301, REQ-591).
 import { designationLookup, enqueueFromImport } from "./autoreview.ts";
+import { enrollGraveyardMission, isMisalignmentTask, settleMisalignmentRepoDeliverables } from "./graveyard-mission.ts";
+import { guardrailHeldTaskIds, isGuardrailHeld } from "./guardrail.ts";
+import { linkedAccountNotCounted } from "./linked-accounts.ts";
 import { settleLedger } from "./settle.ts";
 import {
-  FOLLOW_UP_SUBJECT_PREFIX, GENERATED_TASK_ID_FLOOR, LEAD_AUTO_ID, autoTaskFollowUps, deriveFinding, deriveFollowUps, deriveNodeStatus, followUpPolicy, loadGovernance, loadRepo, type DeriveContext, type RepoContent, type Severity, type Tier, type CommonFrontMatter, type RecordFile,
+  FOLLOW_UP_SUBJECT_PREFIX, GENERATED_TASK_ID_FLOOR, LEAD_AUTO_ID, autoTaskFollowUps, classifyReviews, deriveFinding, deriveFollowUps, deriveNodeStatus, followUpPolicy, loadGovernance, loadRepo, type DeriveContext, type FindingFrontMatter, type RepoContent, type Severity, type Tier, type CommonFrontMatter, type RecordFile,
 } from "@shrincs/checker";
 import { appendAudit, suppressed } from "./audit.ts";
 import { Effect, Schema } from "effect";
-import { SqlClient } from "effect/sql";
+import { SqlClient, SqlError, type Statement } from "effect/sql";
+import { runSqlSync } from "./sqlite-client.ts";
 import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
 import { PublicTaskSlots } from "./task-slots.ts";
 import type { Ctx } from "./context.ts";
-import { all, get, run, tx, type Db } from "./db.ts";
+import { tx, type Db } from "./db.ts";
 import { TitleIndex } from "./dedup.ts";
-import { isBadge, isConflicted, isImplementerId, personRow, refreshTier } from "./people.ts";
+import { isBadge, isConflicted, isImplementerId, personRow, refreshAllTiers } from "./people.ts";
 import { ApiError, MIN, addMs, formatId, iso, parseIdNumber, parseJson } from "./util.ts";
 import { isBacklogged, placeNewTask, taskWindow, windowed, withPlacement } from "./window.ts";
 
@@ -51,8 +55,38 @@ export const UNSOLICITED = "unsolicited-finding";
 /** Slots value meaning "unbounded" (unsolicited-finding). */
 export const UNBOUNDED = 0;
 
+function readAll<A extends object>(
+  db: Db,
+  build: (sql: SqlClient.SqlClient) => Statement.Statement<A>,
+): ReadonlyArray<A> {
+  return runSqlRead(
+    db,
+    Effect.flatMap(SqlClient.SqlClient, (sql) => build(sql)),
+  );
+}
+
+function readOne<A extends object>(
+  db: Db,
+  build: (sql: SqlClient.SqlClient) => Statement.Statement<A>,
+): A | undefined {
+  return runSqlRead(
+    db,
+    Effect.flatMap(SqlClient.SqlClient, (sql) => Effect.map(build(sql), (rows) => rows[0])),
+  );
+}
+
+function writeSql(
+  db: Db,
+  build: (sql: SqlClient.SqlClient) => Statement.Statement<unknown>,
+): void {
+  runSqlSync(
+    db,
+    Effect.flatMap(SqlClient.SqlClient, (sql) => Effect.asVoid(build(sql))),
+  );
+}
+
 export function taskRow(ctx: Ctx, id: string): TaskRow | undefined {
-  return get<TaskRow>(ctx.db, "SELECT * FROM tasks WHERE id = ?", id);
+  return readOne<TaskRow>(ctx.db, (sql) => sql`SELECT * FROM tasks WHERE id = ${id}`);
 }
 
 export interface SlotCounts {
@@ -62,8 +96,10 @@ export interface SlotCounts {
 }
 
 export function slotCounts(ctx: Ctx, taskId: string): SlotCounts {
-  const r = get<{ a: number; f: number }>(ctx.db,
-    "SELECT SUM(CASE WHEN state = 'active' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN state = 'fulfilled' THEN 1 ELSE 0 END) AS f FROM leases WHERE task = ?", taskId);
+  const r = readOne<{ a: number | null; f: number | null }>(
+    ctx.db,
+    (sql) => sql`SELECT SUM(CASE WHEN state = 'active' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN state = 'fulfilled' THEN 1 ELSE 0 END) AS f FROM leases WHERE task = ${taskId}`,
+  );
   return { active: r?.a ?? 0, fulfilled: r?.f ?? 0 };
 }
 
@@ -80,15 +116,28 @@ function slotCountMap(rows: readonly (typeof CountRow.Type)[]) {
 
 /** Bulk slot counts for synchronous dispatch inside the lease transaction. */
 export function allSlotCounts(ctx: Ctx): Map<string, SlotCounts> {
-  return slotCountMap(all(ctx.db, `${countsSql} GROUP BY task`));
+  return runSqlRead(ctx.db, readSlotCounts());
 }
 
-/** A missing group has no active or fulfilled leases. */
-export const readSlotCounts = Effect.fn("Tasks.slotCounts")(function* (id?: string) {
+/**
+ * A missing group has no active or fulfilled leases. With `now`, an active lease past its heartbeat or hard deadline
+ * is not counted, as on the board: the public task reads pass it so the task detail, the task list and the board
+ * agree in the seconds before the sweep marks the lease expired (issue 13279). Issuing work reads the stored state
+ * (`allSlotCounts`) after its own sweep.
+ */
+export const readSlotCounts = Effect.fn("Tasks.slotCounts")(function* (id?: string, now?: string) {
   const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql`${sql.literal(countsSql)} ${id === undefined ? sql.literal("") : sql`AND task = ${id}`} GROUP BY task`;
+  const filter = id === undefined ? sql.literal("") : sql`AND task = ${id}`;
+  const rows = now === undefined
+    ? yield* sql`${sql.literal(countsSql)} ${filter} GROUP BY task`
+    : yield* sql`SELECT task, SUM(CASE WHEN ${sql.literal(LIVE_LEASE_SQL)} THEN 1 ELSE 0 END) AS a,
+        SUM(CASE WHEN state = 'fulfilled' THEN 1 ELSE 0 END) AS f FROM leases l, (SELECT ${now} AS now) clock
+        WHERE state IN ('active','fulfilled') ${filter} GROUP BY task`;
   return slotCountMap(yield* decodeCounts(rows));
 });
+
+/** An active lease that neither deadline has ended yet; `l` is the lease and `clock.now` the time of the read. */
+export const LIVE_LEASE_SQL = "l.state = 'active' AND l.expires_at > clock.now AND l.hard_deadline > clock.now";
 
 /** Shared by the board and single-task queries; `l` is the lease being counted. */
 export const MERGED_LEASE_SQL = `l.state = 'fulfilled'
@@ -101,8 +150,10 @@ export const MERGED_LEASE_SQL = `l.state = 'fulfilled'
  * or lead research may link finding pull requests beside its closing one).
  */
 export function mergedSlots(ctx: Ctx, taskId: string): number {
-  return get<{ n: number }>(ctx.db,
-    `SELECT COUNT(*) AS n FROM leases l WHERE l.task = ? AND ${MERGED_LEASE_SQL}`, taskId)?.n ?? 0;
+  return readOne<{ n: number }>(
+    ctx.db,
+    (sql) => sql`SELECT COUNT(*) AS n FROM leases l WHERE l.task = ${taskId} AND ${sql.literal(MERGED_LEASE_SQL)}`,
+  )?.n ?? 0;
 }
 
 /**
@@ -125,26 +176,32 @@ export function liveState(ctx: Ctx, t: Pick<TaskRow, "id" | "base_state"> & { sl
 const GENERATED_COUNTER = "TASKGEN";
 
 export function nextId(ctx: Ctx, prefix: string): string {
-  let row = get<{ next: number }>(ctx.db, "SELECT next FROM counters WHERE prefix = ?", prefix);
+  let row = readOne<{ next: number }>(ctx.db, (sql) => sql`SELECT next FROM counters WHERE prefix = ${prefix}`);
   if (prefix === "TASK" && row && row.next > GENERATED_TASK_ID_FLOOR) {
     // A `TASK` ID handed out here is for a repo task file and must stay at or below GENERATED_TASK_ID_FLOOR
     // (validator rule task.id-range, issue 3363). A counter past the floor is repaired now, not at the next import.
     repairTaskCounters(ctx);
-    row = get<{ next: number }>(ctx.db, "SELECT next FROM counters WHERE prefix = ?", prefix);
+    row = readOne<{ next: number }>(ctx.db, (sql) => sql`SELECT next FROM counters WHERE prefix = ${prefix}`);
   }
   const n = row?.next ?? 1;
   // Every ID up to the floor is in use: refuse, never hand out an ID in the generated range.
   if (prefix === "TASK" && n > GENERATED_TASK_ID_FLOOR) throw new ApiError("limit-reached", "task-id-range-exhausted");
-  run(ctx.db, "INSERT INTO counters (prefix, next) VALUES (?, ?) ON CONFLICT(prefix) DO UPDATE SET next = excluded.next", prefix, n + 1);
+  writeSql(
+    ctx.db,
+    (sql) => sql`INSERT INTO counters (prefix, next) VALUES (${prefix}, ${n + 1}) ON CONFLICT(prefix) DO UPDATE SET next = excluded.next`,
+  );
   return formatId(prefix, n);
 }
 
 export function bumpCounter(ctx: Ctx, prefix: string, used: number): void {
   // A used task ID moves the counter of the range it is in (repo files and reservations, or generated tasks).
   if (prefix === "TASK" && used > GENERATED_TASK_ID_FLOOR) prefix = GENERATED_COUNTER;
-  const row = get<{ next: number }>(ctx.db, "SELECT next FROM counters WHERE prefix = ?", prefix);
-  if (!row) run(ctx.db, "INSERT INTO counters (prefix, next) VALUES (?, ?)", prefix, used + 1);
-  else if (row.next <= used) run(ctx.db, "UPDATE counters SET next = ? WHERE prefix = ?", used + 1, prefix);
+  const row = readOne<{ next: number }>(ctx.db, (sql) => sql`SELECT next FROM counters WHERE prefix = ${prefix}`);
+  if (!row) {
+    writeSql(ctx.db, (sql) => sql`INSERT INTO counters (prefix, next) VALUES (${prefix}, ${used + 1})`);
+  } else if (row.next <= used) {
+    writeSql(ctx.db, (sql) => sql`UPDATE counters SET next = ${used + 1} WHERE prefix = ${prefix}`);
+  }
 }
 
 /**
@@ -153,8 +210,8 @@ export function bumpCounter(ctx: Ctx, prefix: string, used: number): void {
  */
 function nextGeneratedTaskId(ctx: Ctx): string {
   bumpCounter(ctx, GENERATED_COUNTER, GENERATED_TASK_ID_FLOOR);
-  const n = get<{ next: number }>(ctx.db, "SELECT next FROM counters WHERE prefix = ?", GENERATED_COUNTER)!.next;
-  run(ctx.db, "UPDATE counters SET next = ? WHERE prefix = ?", n + 1, GENERATED_COUNTER);
+  const n = readOne<{ next: number }>(ctx.db, (sql) => sql`SELECT next FROM counters WHERE prefix = ${GENERATED_COUNTER}`)!.next;
+  writeSql(ctx.db, (sql) => sql`UPDATE counters SET next = ${n + 1} WHERE prefix = ${GENERATED_COUNTER}`);
   return formatId("TASK", n);
 }
 
@@ -166,29 +223,45 @@ function nextGeneratedTaskId(ctx: Ctx): string {
  */
 export function repairTaskCounters(ctx: Ctx): void {
   const num = (id: string): number => parseIdNumber(id) ?? 0;
+  const { taskIds, leaseIds, next } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const taskRows = yield* sql<{ id: string }>`SELECT id FROM tasks WHERE id LIKE 'TASK-%'`;
+      const leaseRows = yield* sql<{ id: string }>`SELECT id FROM lease_ids WHERE prefix = 'TASK'`;
+      const counterRows = yield* sql<{ next: number }>`SELECT next FROM counters WHERE prefix = 'TASK'`;
+      return { taskIds: taskRows, leaseIds: leaseRows, next: counterRows[0]?.next };
+    }),
+  );
   const used = [
-    ...all<{ id: string }>(ctx.db, "SELECT id FROM tasks WHERE id LIKE 'TASK-%'").map((r) => num(r.id)),
-    ...all<{ id: string }>(ctx.db, "SELECT id FROM lease_ids WHERE prefix = 'TASK'").map((r) => num(r.id)),
+    ...taskIds.map((r) => num(r.id)),
+    ...leaseIds.map((r) => num(r.id)),
   ];
   const topGenerated = Math.max(0, ...used.filter((n) => n > GENERATED_TASK_ID_FLOOR));
   if (topGenerated > 0) bumpCounter(ctx, GENERATED_COUNTER, topGenerated);
-  const next = get<{ next: number }>(ctx.db, "SELECT next FROM counters WHERE prefix = 'TASK'")?.next;
   // `next` itself is the ID the next reservation gets, so floor + 1 is already out of range (issue 3363).
   if (next !== undefined && next > GENERATED_TASK_ID_FLOOR) {
     if (next - 1 > GENERATED_TASK_ID_FLOOR) bumpCounter(ctx, GENERATED_COUNTER, next - 1);
-    run(ctx.db, "UPDATE counters SET next = ? WHERE prefix = 'TASK'", Math.max(0, ...used.filter((n) => n <= GENERATED_TASK_ID_FLOOR)) + 1);
+    const repairedNext = Math.max(0, ...used.filter((n) => n <= GENERATED_TASK_ID_FLOOR)) + 1;
+    writeSql(ctx.db, (sql) => sql`UPDATE counters SET next = ${repairedNext} WHERE prefix = 'TASK'`);
   }
 }
-
-/** Tables that name a task by ID (besides `tasks` itself). */
-const TASK_REFERENCES: readonly [table: string, column: string][] = [["leases", "task"], ["notes", "task"], ["implementer_entries", "round_task"]];
 
 /** Gives a generated task a fresh ID in the generated range; its leases, notes and round entries follow it. */
 function moveGeneratedTask(ctx: Ctx, t: TaskRow, now: string, actor: string, requestId: string): string {
   const to = nextGeneratedTaskId(ctx);
-  const leases = all<{ id: string }>(ctx.db, "SELECT id FROM leases WHERE task = ? ORDER BY id", t.id).map((l) => l.id);
-  run(ctx.db, "UPDATE tasks SET id = ? WHERE id = ?", to, t.id);
-  for (const [table, column] of TASK_REFERENCES) run(ctx.db, `UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`, to, t.id);
+  const leases = readAll<{ id: string }>(ctx.db, (sql) => sql`SELECT id FROM leases WHERE task = ${t.id} ORDER BY id`).map((l) => l.id);
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE tasks SET id = ${to} WHERE id = ${t.id}`;
+      yield* sql`UPDATE leases SET task = ${to} WHERE task = ${t.id}`;
+      yield* sql`UPDATE notes SET task = ${to} WHERE task = ${t.id}`;
+      yield* sql`UPDATE implementer_entries SET round_task = ${to} WHERE round_task = ${t.id}`;
+      yield* sql`UPDATE misalignments SET task_id = ${to} WHERE task_id = ${t.id}`;
+    }),
+  );
   appendAudit(ctx.db, { at: now, actor, op: "task.reid", object: t.id, prior_state: t.base_state, new_state: t.base_state, request_id: requestId, reason: "task-id-collision",
     data: { to, kind: t.kind, subject: t.subject, round: t.subject_round, leases } });
   return to;
@@ -205,21 +278,37 @@ function moveGeneratedTask(ctx: Ctx, t: TaskRow, now: string, actor: string, req
  */
 const FIRST_OVERWRITE_20261213 = "2026-12-13T01:17:52.000Z";
 function repairInPlaceTakeovers(ctx: Ctx, now: string, actor: string, requestId: string): void {
-  const entries = all<{ object: string; at: string; data: string | null }>(ctx.db, "SELECT object, at, data FROM audit WHERE op = 'task.import' AND reason = 'task-id-collision' ORDER BY seq");
+  const entries = readAll<{ object: string; at: string; data: string | null }>(
+    ctx.db,
+    (sql) => sql`SELECT object, at, data FROM audit WHERE op = 'task.import' AND reason = 'task-id-collision' ORDER BY seq`,
+  );
   for (const e of entries) {
     const replaced = parseJson<{ replaced?: { kind?: string; subject?: string; round?: number } }>(e.data ?? "{}", {}).replaced;
     const repoTask = taskRow(ctx, e.object);
     if (!replaced?.kind || !replaced.subject || !repoTask || repoTask.synthetic === 1) continue;
+    const replacedKind = replaced.kind;
+    const replacedSubject = replaced.subject;
+    const replacedRound = replaced.round ?? 1;
     const n = parseIdNumber(e.object) ?? 0;
     const arrived = n >= 3601 && n <= 3610 ? FIRST_OVERWRITE_20261213 : e.at;
-    const mine = all<{ id: string }>(ctx.db, "SELECT id FROM leases WHERE task = ? AND (kind != ? OR issued_at < ?) ORDER BY id", e.object, repoTask.kind, arrived).map((l) => l.id);
+    const mine = readAll<{ id: string }>(
+      ctx.db,
+      (sql) => sql`SELECT id FROM leases WHERE task = ${e.object} AND (kind != ${repoTask.kind} OR issued_at < ${arrived}) ORDER BY id`,
+    ).map((l) => l.id);
     if (mine.length === 0) continue;
-    const target = get<{ id: string }>(ctx.db, "SELECT id FROM tasks WHERE synthetic = 1 AND kind = ? AND subject = ? AND subject_round = ?", replaced.kind, replaced.subject, replaced.round ?? 1);
+    const target = readOne<{ id: string }>(
+      ctx.db,
+      (sql) => sql`SELECT id FROM tasks WHERE synthetic = 1 AND kind = ${replacedKind} AND subject = ${replacedSubject} AND subject_round = ${replacedRound}`,
+    );
     if (!target) continue; // the subject no longer needs a generated task (decided, promoted); the leases stay where they are
-    for (const [table, column] of TASK_REFERENCES) {
-      if (table === "implementer_entries") continue;
-      run(ctx.db, `UPDATE ${table} SET ${column} = ? WHERE ${column} = ? AND ${table === "leases" ? "id" : "lease"} IN (${mine.map(() => "?").join(",")})`, target.id, e.object, ...mine);
-    }
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE leases SET task = ${target.id} WHERE task = ${e.object} AND id IN ${sql.in(mine)}`;
+        yield* sql`UPDATE notes SET task = ${target.id} WHERE task = ${e.object} AND lease IN ${sql.in(mine)}`;
+      }),
+    );
     appendAudit(ctx.db, { at: now, actor, op: "lease.retask", object: e.object, request_id: requestId, reason: "task-id-collision", data: { to: target.id, leases: mine } });
   }
 }
@@ -266,9 +355,13 @@ export const ESCALATION_SUFFIX = "#escalation";
  */
 export function escalationClosedLookup(ctx: Ctx, repo: RepoContent | null = ctx.repo): (findingId: string, round: number) => boolean {
   return (fid, round) => {
-    const t = get<{ id: string; slots: number }>(ctx.db, "SELECT id, slots FROM tasks WHERE synthetic = 1 AND kind = 'finding-review' AND subject = ? AND subject_round = ?", `${fid}${ESCALATION_SUFFIX}`, round);
+    const subject = `${fid}${ESCALATION_SUFFIX}`;
+    const t = readOne<{ id: string; slots: number }>(
+      ctx.db,
+      (sql) => sql`SELECT id, slots FROM tasks WHERE synthetic = 1 AND kind = 'finding-review' AND subject = ${subject} AND subject_round = ${round}`,
+    );
     if (!t || t.slots <= 0) return false;
-    const fulfilled = all<{ id: string }>(ctx.db, "SELECT id FROM leases WHERE task = ? AND state = 'fulfilled'", t.id);
+    const fulfilled = readAll<{ id: string }>(ctx.db, (sql) => sql`SELECT id FROM leases WHERE task = ${t.id} AND state = 'fulfilled'`);
     if (fulfilled.length < t.slots) return false;
     const reviews = repo?.findings.find((b) => b.finding.data.id === fid)?.reviews ?? [];
     const onMain = new Set(reviews.filter((r) => (r.data.review_round ?? 1) === round).map((r) => r.data.lease));
@@ -279,8 +372,11 @@ export function escalationClosedLookup(ctx: Ctx, repo: RepoContent | null = ctx.
 /** The (finding, round) pairs whose escalation slots have closed, for the public snapshot (the site derives states from it). */
 export function closedEscalations(ctx: Ctx): { finding: string; round: number }[] {
   const closed = escalationClosedLookup(ctx);
-  return all<{ subject: string; subject_round: number }>(ctx.db,
-    "SELECT subject, subject_round FROM tasks WHERE synthetic = 1 AND kind = 'finding-review' AND subject LIKE ? ORDER BY subject, subject_round", `%${ESCALATION_SUFFIX}`)
+  const like = `%${ESCALATION_SUFFIX}`;
+  return readAll<{ subject: string; subject_round: number }>(
+    ctx.db,
+    (sql) => sql`SELECT subject, subject_round FROM tasks WHERE synthetic = 1 AND kind = 'finding-review' AND subject LIKE ${like} ORDER BY subject, subject_round`,
+  )
     .map((t) => ({ finding: t.subject.slice(0, -ESCALATION_SUFFIX.length), round: t.subject_round }))
     .filter((e) => closed(e.finding, e.round));
 }
@@ -289,19 +385,67 @@ export function requireFinalAutoReview(ctx: Ctx): boolean {
   return Boolean((ctx.autoReview || ctx.autoReviewGate) && Number(ctx.policy.quorum.auto_review_min_swarm_reviews ?? 0) > 0);
 }
 
-export function deriveCtx(ctx: Ctx): DeriveContext {
+/**
+ * The derivation context for `repo` (default: the imported content). `repo` is where review IDs are resolved to their
+ * reviewer and subject authors for the linked-account rule; pass it when deriving content other than `ctx.repo`.
+ */
+export function deriveCtx(ctx: Ctx, repo: RepoContent | null = ctx.repo): DeriveContext {
+  return buildDeriveCtx(ctx, designationLookup, repo);
+}
+
+/** Automatic review evaluates peer evidence without reading prior designations. */
+export function deriveCtxWithoutDesignations(ctx: Ctx, repo: RepoContent | null = ctx.repo): DeriveContext {
+  return buildDeriveCtx(ctx, undefined, repo);
+}
+
+function buildDeriveCtx(ctx: Ctx, lookup: typeof designationLookup | undefined, repo: RepoContent | null): DeriveContext {
+  let reviewTimes: { byRevId: Map<string, string>; byPair: Map<string, string> } | null = null;
+  const getReviewTimes = () => {
+    if (reviewTimes) return reviewTimes;
+    const byRevId = new Map<string, string>();
+    const byPair = new Map<string, string>();
+    const leaseIdRows = readAll<{ id: string; issued_at: string }>(
+      ctx.db,
+      (sql) => sql`SELECT i.id, l.issued_at FROM lease_ids i JOIN leases l ON l.id = i.lease WHERE i.id LIKE 'REV-%'`,
+    );
+    for (const r of leaseIdRows) {
+      const prev = byRevId.get(r.id);
+      if (!prev || r.issued_at > prev) byRevId.set(r.id, r.issued_at);
+    }
+    const histRows = readAll<{ reviewer: number; subject: string; at: string }>(
+      ctx.db,
+      (sql) => sql`SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%'`,
+    );
+    for (const r of histRows) {
+      const baseSubject = r.subject.split("#")[0] ?? r.subject;
+      const key = `${r.reviewer}|${baseSubject}`;
+      const prev = byPair.get(key);
+      if (!prev || r.at > prev) byPair.set(key, r.at);
+    }
+    reviewTimes = { byRevId, byPair };
+    return reviewTimes;
+  };
   return {
     policy: ctx.policy,
     now: ctx.now(),
     people: (id: number) => {
-      const p = get<{ tier: string }>(ctx.db, "SELECT tier FROM people WHERE id = ?", id);
       const row = personRow(ctx, id);
-      return { tier: (p?.tier ?? "T1") as Tier, badge: isBadge(ctx, id), conflicted: row ? isConflicted(ctx, row) : isImplementerId(ctx, id) };
+      return { tier: (row?.tier ?? "T1") as Tier, badge: isBadge(ctx, id), conflicted: row ? isConflicted(ctx, row) : isImplementerId(ctx, id) };
     },
-    designation: designationLookup(ctx),
+    designation: lookup?.(ctx, { repo }),
+    // Independence (REQ-593, REQ-596, REQ-204): a review by an account linked to an author of its subject (flagged
+    // cluster, recorded violation, declared second account) does not count toward quorum. Without links nothing changes.
+    notCounted: linkedAccountNotCounted(ctx, repo),
     requireFinalAutoReview: requireFinalAutoReview(ctx),
+    reviewRecordedAt: (reviewId, reviewer, subjectId) => {
+      const times = getReviewTimes();
+      return times.byRevId.get(reviewId) ?? times.byPair.get(`${reviewer}|${subjectId}`);
+    },
     activeReviewLeases: (fid: string) =>
-      get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases l JOIN tasks t ON t.id = l.task WHERE t.subject = ? AND l.state = 'active'", fid)?.n ?? 0,
+      readOne<{ n: number }>(
+        ctx.db,
+        (sql) => sql`SELECT COUNT(*) AS n FROM leases l JOIN tasks t ON t.id = l.task WHERE t.subject = ${fid} AND l.state = 'active'`,
+      )?.n ?? 0,
     escalationClosed: escalationClosedLookup(ctx),
   };
 }
@@ -311,6 +455,8 @@ const TRACK_BY_NODE: Record<string, string> = { PRF: "formal-methods", TVS: "eng
 export interface SynthSpec {
   /** Rebuild only: restore this exact task ID (and availability) instead of drawing the next one. */
   restore?: { id: string; available_at: string };
+  /** Skip review slot jitter so the synthetic task is claimable immediately. */
+  immediate?: boolean;
   kind: string;
   subject: string;
   round: number;
@@ -332,12 +478,17 @@ export interface SynthSpec {
   priority?: number;
   /** False when title/scope embeds contributor-written text (forces Part 8 envelope). Default true. */
   scopeByMaintainer?: boolean;
+  /** True when a newly synthesized task must bypass backlog deferral and enter the active window immediately. */
+  unwindowed?: boolean;
   /** Extra fields for the `task.synthesize` audit entry, for tasks a rebuild restores from it (question sourcing, ADR 0040). */
   audit?: Record<string, unknown>;
 }
 
 export function ensureSynthetic(ctx: Ctx, spec: SynthSpec, requestId: string, actor: string): boolean {
-  const existing = get<{ id: string; slots: number; badge_slots: number; priority: number; base_state: string; subject_authors: string; baseline: string; pins: string }>(ctx.db, "SELECT id, slots, badge_slots, priority, base_state, subject_authors, baseline, pins FROM tasks WHERE synthetic = 1 AND kind = ? AND subject = ? AND subject_round = ?", spec.kind, spec.subject, spec.round);
+  const existing = readOne<{ id: string; slots: number; badge_slots: number; priority: number; base_state: string; subject_authors: string; baseline: string; pins: string }>(
+    ctx.db,
+    (sql) => sql`SELECT id, slots, badge_slots, priority, base_state, subject_authors, baseline, pins FROM tasks WHERE synthetic = 1 AND kind = ${spec.kind} AND subject = ${spec.subject} AND subject_round = ${spec.round}`,
+  );
   if (existing) {
     // A subject can gain authors after its task was made: a graph-curation PR adds its curator to the node's authors.
     // Keep the stored list current so the own-work check (eligibleFor, protocol 7.1) sees them. Never drop an author:
@@ -346,32 +497,37 @@ export function ensureSynthetic(ctx: Ctx, spec: SynthSpec, requestId: string, ac
     const added = spec.authors.filter((a) => !stored.includes(a));
     if (added.length > 0) {
       const authors = [...stored, ...added];
-      run(ctx.db, "UPDATE tasks SET subject_authors = ? WHERE id = ?", JSON.stringify(authors), existing.id);
+      const authorsJson = JSON.stringify(authors);
+      writeSql(ctx.db, (sql) => sql`UPDATE tasks SET subject_authors = ${authorsJson} WHERE id = ${existing.id}`);
       appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.authors", object: existing.id, request_id: requestId, reason: "subject authors changed", data: { added, subject_authors: authors } });
     }
     // The subject moves to a new baseline or new pins after its task was made (a baseline-update PR, issue 948): an
     // open task follows it, so a lease names what the reviewer must check now. A done task keeps what it was reviewed at.
     const pins = spec.pins ? JSON.stringify(spec.pins) : existing.pins;
     if (existing.base_state === "open" && (existing.baseline !== spec.baseline || existing.pins !== pins)) {
-      run(ctx.db, "UPDATE tasks SET baseline = ?, pins = ? WHERE id = ?", spec.baseline, pins, existing.id);
+      writeSql(ctx.db, (sql) => sql`UPDATE tasks SET baseline = ${spec.baseline}, pins = ${pins} WHERE id = ${existing.id}`);
       appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.rebaseline", object: existing.id, prior_state: "open", new_state: "open", request_id: requestId, reason: "subject baseline or pins changed", data: { baseline: spec.baseline, pins: parseJson<string[]>(pins, []), prior: { baseline: existing.baseline, pins: parseJson<string[]>(existing.pins, []) } } });
     }
     // Policy changes (ADR 0032) reach open tasks: more slots (never fewer) and badge reservations dropped.
     if (existing.base_state === "open" && (existing.slots < spec.slots || existing.badge_slots > spec.badgeSlots)) {
-      run(ctx.db, "UPDATE tasks SET slots = ?, badge_slots = ? WHERE id = ?", Math.max(existing.slots, spec.slots), Math.min(existing.badge_slots, spec.badgeSlots), existing.id);
-      appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.reslot", object: existing.id, prior_state: "open", new_state: "open", request_id: requestId, reason: "policy", data: { slots: Math.max(existing.slots, spec.slots), badge_slots: Math.min(existing.badge_slots, spec.badgeSlots) } });
+      const nextSlots = Math.max(existing.slots, spec.slots);
+      const nextBadgeSlots = Math.min(existing.badge_slots, spec.badgeSlots);
+      writeSql(ctx.db, (sql) => sql`UPDATE tasks SET slots = ${nextSlots}, badge_slots = ${nextBadgeSlots} WHERE id = ${existing.id}`);
+      appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.reslot", object: existing.id, prior_state: "open", new_state: "open", request_id: requestId, reason: "policy", data: { slots: nextSlots, badge_slots: nextBadgeSlots } });
     }
     if (existing.base_state === "open" && spec.priority !== undefined && existing.priority !== spec.priority) {
-      run(ctx.db, "UPDATE tasks SET priority = ? WHERE id = ?", spec.priority, existing.id);
+      const nextPriority = spec.priority;
+      writeSql(ctx.db, (sql) => sql`UPDATE tasks SET priority = ${nextPriority} WHERE id = ${existing.id}`);
     }
     return false;
   }
   const now = ctx.now();
-  const merged = get<{ merged_at: string }>(ctx.db, "SELECT merged_at FROM merges WHERE subject = ?", spec.subject.split("#")[0] as string)?.merged_at;
+  const baseSubject = spec.subject.split("#")[0] as string;
+  const merged = readOne<{ merged_at: string }>(ctx.db, (sql) => sql`SELECT merged_at FROM merges WHERE subject = ${baseSubject}`)?.merged_at;
   const [jlo, jhi] = ctx.policy.quorum.review_slot_jitter_minutes;
   const jitter = (jlo + ctx.random() * (jhi - jlo)) * MIN;
   const base = merged ? new Date(merged) : now;
-  const available = spec.restore?.available_at ?? iso(addMs(base, jitter));
+  const available = spec.restore?.available_at ?? (spec.immediate ? iso(now) : iso(addMs(base, jitter)));
   // Generated tasks take IDs above GENERATED_TASK_ID_FLOOR from their own counter; repo task files stay at or below it
   // (validator rule task.id-range), so the two can never meet.
   const id = spec.restore?.id ?? nextGeneratedTaskId(ctx);
@@ -379,16 +535,21 @@ export function ensureSynthetic(ctx: Ctx, spec: SynthSpec, requestId: string, ac
   const scope = spec.scope ?? `Assigned ${spec.kind} of ${spec.subject} (review round ${spec.round}). Follow protocol/templates/${spec.kind}.md.`;
   const trusted = spec.scopeByMaintainer === false ? 0 : 1;
   // Active task window (ADR 0041): a generated question enters the backlog when the active set is full.
-  const backlog = placeNewTask(ctx, { kind: spec.kind, synthetic: 1, subject: spec.subject, slots: spec.slots });
-  run(ctx.db,
-    `INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, targets, baseline, pins, skill_track, min_tier, tools, slots, badge_slots, priority,
+  const backlog = placeNewTask(ctx, { kind: spec.kind, synthetic: 1, subject: spec.subject, slots: spec.slots, unwindowed: spec.unwindowed });
+  const targetsJson = JSON.stringify(spec.targets);
+  const pinsJson = JSON.stringify(spec.pins ?? []);
+  const priority = spec.priority ?? 0;
+  const deliverable = spec.deliverable ?? (spec.kind === "finding-review" ? "One review file: findings/<FND>/reviews/<REV>.md" : "One review file: reviews/<REV>.md");
+  const authorsJson = JSON.stringify(spec.authors);
+  const importedAt = iso(now);
+  writeSql(
+    ctx.db,
+    (sql) => sql`INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, targets, baseline, pins, skill_track, min_tier, tools, slots, badge_slots, priority,
       points_basis, deliverable, base_state, synthetic, subject, subject_round, subject_authors, subject_severity, available_at, imported_at, backlog)
-     VALUES (?,?,?,?,?,?,?,?, ?, ?, '[]', ?, ?, ?, 'by-outcome', ?, 'open', 1, ?, ?, ?, ?, ?, ?, ?)`,
-    id, spec.kind, spec.title, scope, trusted, JSON.stringify(spec.targets), spec.baseline, JSON.stringify(spec.pins ?? []), spec.track, spec.minTier, spec.slots, spec.badgeSlots, spec.priority ?? 0,
-    spec.deliverable ?? (spec.kind === "finding-review" ? "One review file: findings/<FND>/reviews/<REV>.md" : "One review file: reviews/<REV>.md"),
-    spec.subject, spec.round, JSON.stringify(spec.authors), spec.severity, available, iso(now), backlog);
+     VALUES (${id}, ${spec.kind}, ${spec.title}, ${scope}, ${trusted}, ${targetsJson}, ${spec.baseline}, ${pinsJson}, ${spec.track}, ${spec.minTier}, '[]', ${spec.slots}, ${spec.badgeSlots}, ${priority}, 'by-outcome', ${deliverable}, 'open', 1, ${spec.subject}, ${spec.round}, ${authorsJson}, ${spec.severity}, ${available}, ${importedAt}, ${backlog})`,
+  );
   appendAudit(ctx.db, {
-    at: iso(now), actor, op: "task.synthesize", object: id, prior_state: null, new_state: "open", request_id: requestId,
+    at: importedAt, actor, op: "task.synthesize", object: id, prior_state: null, new_state: "open", request_id: requestId,
     reason: `${spec.kind} for ${spec.subject} round ${spec.round}`,
     data: { kind: spec.kind, subject: spec.subject, round: spec.round, slots: spec.slots, available_at: available, ...(spec.audit ?? {}), ...(backlog ? { backlog: true } : {}) },
   });
@@ -414,16 +575,47 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
   const res: ImportResult = { imported: 0, changed: 0, retired: 0, synthesized: 0, ledger_posted: 0 };
   const now = iso(ctx.now());
   const pinIds = new Set(repo.pins.map((p) => p.data.id));
+  const pinById = new Map(repo.pins.map((p) => [p.data.id, p.data]));
+  const currentPinByKey = new Map(
+    repo.pins.filter((p) => p.data.baseline === repo.baselineCurrent).map((p) => [p.data.key, p.data]),
+  );
+  const lookupPinPath = (paths: Record<string, string> | undefined, relPath: string): string | undefined => {
+    if (!paths || typeof paths !== "object") return undefined;
+    if (Object.hasOwn(paths, relPath)) return paths[relPath];
+    const dir = Object.keys(paths).find((k) => k.endsWith("/") && relPath.startsWith(k));
+    return dir !== undefined ? paths[dir] : undefined;
+  };
+  const isPinCompatibleWithCurrent = (ref: { pin: string; path?: string; blob?: string }): boolean => {
+    const oldPin = pinById.get(ref.pin);
+    if (!oldPin) return false;
+    const curPin = currentPinByKey.get(oldPin.key);
+    if (!curPin || oldPin.repo !== curPin.repo || oldPin.commit !== curPin.commit) return false;
+    if (typeof ref.path === "string") {
+      const curPaths = curPin.paths && typeof curPin.paths === "object" ? curPin.paths : {};
+      if (Object.keys(curPaths).length > 0) {
+        const curVal = lookupPinPath(curPaths, ref.path);
+        if (curVal === undefined) return false;
+        if (ref.blob !== undefined && curVal !== "unverified" && curVal !== ref.blob) return false;
+        const oldVal = lookupPinPath(oldPin.paths, ref.path);
+        if (oldVal !== undefined && oldVal !== "unverified" && curVal !== "unverified" && oldVal !== curVal) return false;
+      }
+    }
+    return true;
+  };
   // One count of the room in the active task window for the whole import (ADR 0041).
   withPlacement(ctx, () => tx(ctx.db, () => {
     seedCounters(ctx, repo);
-    const existingTasks = new Map(all<TaskRow>(ctx.db, "SELECT * FROM tasks").map((t) => [t.id, t]));
+    const existingTasks = new Map(readAll<TaskRow>(ctx.db, (sql) => sql`SELECT * FROM tasks`).map((t) => [t.id, t]));
     const seen = new Set<string>();
     for (const f of repo.tasks) {
       const d = f.data;
       seen.add(d.id);
-      const cited = (d.pins ?? []).map((p) => p.pin);
-      const stale = (d.baseline !== undefined && d.baseline !== repo.baselineCurrent) || cited.some((p) => !pinIds.has(p));
+      const pinRefs = d.pins ?? [];
+      const cited = pinRefs.map((p) => p.pin);
+      const missingPin = cited.some((p) => !pinIds.has(p));
+      const baselineDiffers = d.baseline !== undefined && d.baseline !== repo.baselineCurrent;
+      const compatibleCarry = !missingPin && baselineDiffers && pinRefs.length > 0 && pinRefs.every(isPinCompatibleWithCurrent);
+      const stale = missingPin || (baselineDiffers && !compatibleCarry);
       // A repo task whose ID the API already gave to a task it generated (a review or follow-up task). Before the ID
       // ranges were split, proposals picked IDs ahead of the shared counter, and batches merged out of order met IDs
       // issued in between (2026-12-13: the import overwrote ten generated tasks, then failed on tasks_subject and
@@ -435,9 +627,9 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
         prev = undefined;
       }
       let base = d.retired ? "retired" : d.paused ? "paused" : stale ? "stale-baseline" : "open";
-      if (base === "open" && prev?.base_state === "done") base = "done";
+      if ((base === "open" || base === "stale-baseline") && prev?.base_state === "done") base = "done";
       const bulkCap = typeof ctx.policy.dispatch.bulk_lead_research_priority_cap === "number" ? ctx.policy.dispatch.bulk_lead_research_priority_cap : null;
-      const priority = d.kind === "lead-research" && bulkCap !== null ? Math.min(d.priority ?? 0, bulkCap) : (d.priority ?? 0);
+      const priority = d.kind === "lead-research" && !d.scope_author_maintainer && bulkCap !== null ? Math.min(d.priority ?? 0, bulkCap) : (d.priority ?? 0);
       const fields = [
         d.kind, d.title, d.scope, d.scope_author_maintainer ? 1 : 0, JSON.stringify(d.targets ?? []), d.baseline ?? repo.baselineCurrent,
         JSON.stringify(cited), d.skill_track, d.min_tier, JSON.stringify(d.tools_needed ?? []), d.slots, priority,
@@ -449,10 +641,12 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
         // later. Tasks already here are not moved.
         const fresh = { kind: d.kind, synthetic: 0, slots: d.slots };
         const backlog = base === "open" ? placeNewTask(ctx, fresh) : windowed(taskWindow(ctx), fresh) && !suppressed.has(ctx.db) ? 1 : 0;
-        run(ctx.db,
-          `INSERT INTO tasks (kind, title, scope, scope_by_maintainer, targets, baseline, pins, skill_track, min_tier, tools, slots, priority, points_basis,
-            deliverable, base_state, path, imported_at, id, available_at, backlog) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          ...fields, d.id, now, backlog);
+        writeSql(
+          ctx.db,
+          (sql) => sql`INSERT INTO tasks (kind, title, scope, scope_by_maintainer, targets, baseline, pins, skill_track, min_tier, tools, slots, priority, points_basis,
+            deliverable, base_state, path, imported_at, id, available_at, backlog)
+            VALUES (${fields[0]}, ${fields[1]}, ${fields[2]}, ${fields[3]}, ${fields[4]}, ${fields[5]}, ${fields[6]}, ${fields[7]}, ${fields[8]}, ${fields[9]}, ${fields[10]}, ${fields[11]}, ${fields[12]}, ${fields[13]}, ${fields[14]}, ${fields[15]}, ${fields[16]}, ${d.id}, ${now}, ${backlog})`,
+        );
         appendAudit(ctx.db, { at: now, actor, op: "task.import", object: d.id, prior_state: null, new_state: base, request_id: requestId, data: { kind: d.kind, slots: d.slots, path: f.path, ...(backlog ? { backlog: true } : {}) } });
         res.imported++;
       } else {
@@ -474,10 +668,11 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
           prev.base_state === fields[14] &&
           prev.path === fields[15];
         if (!unchanged) {
-          run(ctx.db,
-            `UPDATE tasks SET kind=?, title=?, scope=?, scope_by_maintainer=?, targets=?, baseline=?, pins=?, skill_track=?, min_tier=?, tools=?, slots=?,
-              priority=?, points_basis=?, deliverable=?, base_state=?, path=?, imported_at=? WHERE id = ?`,
-            ...fields, d.id);
+          writeSql(
+            ctx.db,
+            (sql) => sql`UPDATE tasks SET kind=${fields[0]}, title=${fields[1]}, scope=${fields[2]}, scope_by_maintainer=${fields[3]}, targets=${fields[4]}, baseline=${fields[5]}, pins=${fields[6]}, skill_track=${fields[7]}, min_tier=${fields[8]}, tools=${fields[9]}, slots=${fields[10]},
+              priority=${fields[11]}, points_basis=${fields[12]}, deliverable=${fields[13]}, base_state=${fields[14]}, path=${fields[15]}, imported_at=${fields[16]} WHERE id = ${d.id}`,
+          );
           if (prev.base_state !== base) {
             appendAudit(ctx.db, { at: now, actor, op: "task.state", object: d.id, prior_state: prev.base_state, new_state: base, request_id: requestId, reason: "reimport" });
             res.changed++;
@@ -485,26 +680,31 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
         }
       }
     }
-    for (const t of all<TaskRow>(ctx.db, "SELECT * FROM tasks WHERE synthetic = 0 AND base_state != 'retired'")) {
+    for (const t of readAll<TaskRow>(ctx.db, (sql) => sql`SELECT * FROM tasks WHERE synthetic = 0 AND base_state != 'retired'`)) {
       if (seen.has(t.id)) continue;
-      run(ctx.db, "UPDATE tasks SET base_state = 'retired' WHERE id = ?", t.id);
+      writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'retired' WHERE id = ${t.id}`);
       appendAudit(ctx.db, { at: now, actor, op: "task.state", object: t.id, prior_state: t.base_state, new_state: "retired", request_id: requestId, reason: "removed-from-main" });
       res.retired++;
     }
     // Standing unsolicited-finding task (REQ-204, REQ-301).
     if (!taskRow(ctx, UNSOLICITED)) {
-      run(ctx.db,
-        `INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, skill_track, min_tier, slots, points_basis, deliverable, base_state, synthetic, available_at, imported_at)
-         VALUES (?, ?, 'Unsolicited finding', 'Submit one out-of-band finding under a short lease.', 1, 'general', 'T1', ?, 'by-outcome', 'findings/<FND>/finding.md', 'open', 1, ?, ?)`,
-        UNSOLICITED, UNSOLICITED, UNBOUNDED, now, now);
+      writeSql(
+        ctx.db,
+        (sql) => sql`INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, skill_track, min_tier, slots, points_basis, deliverable, base_state, synthetic, available_at, imported_at)
+         VALUES (${UNSOLICITED}, ${UNSOLICITED}, 'Unsolicited finding', 'Submit one out-of-band finding under a short lease.', 1, 'general', 'T1', ${UNBOUNDED}, 'by-outcome', 'findings/<FND>/finding.md', 'open', 1, ${now}, ${now})`,
+      );
       appendAudit(ctx.db, { at: now, actor, op: "task.synthesize", object: UNSOLICITED, new_state: "open", request_id: requestId });
     }
     res.synthesized += synthesize(ctx, repo, requestId, actor);
+    enrollGraveyardMission(ctx, repo);
     repairInPlaceTakeovers(ctx, now, actor, requestId);
-    if (opts.settle !== false) settleAnsweredTasks(ctx, requestId, actor);
+    if (opts.settle !== false) {
+      settleMisalignmentRepoDeliverables(ctx, repo, requestId, actor);
+      settleAnsweredTasks(ctx, requestId, actor);
+    }
   }));
-  if (opts.settle !== false) res.ledger_posted = settleLedger(ctx, repo, requestId);
   if (ctx.autoReview) tx(ctx.db, () => enqueueFromImport(ctx, repo, requestId));
+  if (opts.settle !== false) res.ledger_posted = settleLedger(ctx, repo, requestId);
   tx(ctx.db, () => refreshAllTiers(ctx, requestId));
   return res;
 }
@@ -515,14 +715,125 @@ function badgeSlotAt(q: Ctx["policy"]["quorum"], sev: string): boolean {
   return list.includes(sev);
 }
 
+const SHRINCS_NEXUS_RE =
+  /\b(shrincs|libshrincs|p2mr|0xc2|0xc4|p-?521|tripwire|bip[- ]?360|checksigmux|pk_mux|multi_mux|wots(?:\+c|\+tw|-tw)?|fors|f?xmss|bxmss|uxmss|slh[-_ ]?dsa|sphincs|h_grind|script_verify_p2mr|witness[-_ ]v2|pqc)\b/i;
+const SHRINCS_IDENT_RE = /(?:^|[^a-z0-9])(shrincs|libshrincs|p2mr|checksigmux|f?xmss|bxmss|uxmss)(?:$|[^a-z0-9])/i;
+const SHRINCS_NEXUS_PATH_PREFIXES = ["src/crypto/shrincs", "src/crypto/p521", "src/script/p2mr", "doc/p2mr-pqc"];
+const CORE_CONSENSUS_PIN_PREFIXES = [
+  "src/crypto/shrincs",
+  "src/crypto/p521",
+  "src/script/p2mr",
+  "src/script/interpreter",
+  "doc/p2mr-pqc.md",
+];
+const QT_GUI_RE =
+  /(?:^|[^A-Za-z0-9_-])src\/(?:qt|gui)\/|\bbitcoin-qt\b|\bIntro::|\b(?:QDialog|QWidget|QMainWindow|QMessageBox|PSBTOperationsDialog|WalletModel|ClientModel|OptionsModel|BitcoinGUI|GUIUtil|SendCoinsDialog|ReceiveCoinsDialog|CoinControlDialog|TransactionTableModel|AddressTableModel|SignVerifyMessageDialog|OpenURIDialog|RPCConsole|FreespaceChecker|PlatformStyle|Notificator)\b/i;
+const CORE_WALLET_RE =
+  /(?:^|[^A-Za-z0-9_-])src\/wallet\/|\b(?:CWallet|CoinGrinder|WalletBatch|CreateTransactionInternal|SelectCoins[A-Za-z0-9_]*|AbandonTransaction|feebumper|psbtbumpfee|importdescriptors|ProcessDescriptorImport)\b/i;
+
+function stripRepoMentions(s: unknown): string {
+  return typeof s === "string"
+    ? s.replace(/shrincsnet\/[A-Za-z0-9_.-]+/gi, " ").replace(/shrincs\.review/gi, " ")
+    : "";
+}
+
+function normFindingPinPath(p: unknown): string {
+  return typeof p === "string" ? p.replace(/^\.?\/+/, "").toLowerCase() : "";
+}
+
+/**
+ * Pure dispatch filter (dispatch-12): returns true when a finding's synthetic `finding-review` slots should be
+ * deprioritized behind normal research/review work (`deprioritized_review_priority`, Class 6) because the finding
+ * targets Qt/GUI surfaces or generic non-SHRINCS upstream Bitcoin Core (`net-node`) wallet/unpinned code.
+ */
+export function isDeprioritizedFindingForReview(f: FindingFrontMatter): boolean {
+  const pins = Array.isArray(f.pins) ? f.pins : [];
+  const targets = Array.isArray(f.targets) ? f.targets.filter((t): t is string => typeof t === "string") : [];
+  const links = Array.isArray(f.links) ? f.links : [];
+
+  const qtHaystack = [
+    f.title,
+    f.summary,
+    f.claim,
+    ...targets,
+    ...pins.map((p) => `${p?.path ?? ""} ${p?.symbol ?? ""}`),
+  ]
+    .filter((x): x is string => typeof x === "string")
+    .join("\n");
+  if (
+    pins.some((p) => {
+      const path = normFindingPinPath(p?.path);
+      return path.startsWith("src/qt/") || path.startsWith("src/gui/");
+    })
+    || QT_GUI_RE.test(qtHaystack)
+  ) {
+    return true;
+  }
+
+  const strippedNexusText = [
+    stripRepoMentions(f.title),
+    stripRepoMentions(f.summary),
+    stripRepoMentions(f.claim),
+    stripRepoMentions(f.evidence),
+    ...targets.map(stripRepoMentions),
+    ...pins.map((p) => `${stripRepoMentions(p?.path)} ${stripRepoMentions(p?.symbol)}`),
+  ].join("\n");
+  const hasShrincsNexus =
+    SHRINCS_NEXUS_RE.test(strippedNexusText)
+    || SHRINCS_IDENT_RE.test(strippedNexusText)
+    || pins.some((p) => {
+      const path = normFindingPinPath(p?.path);
+      return SHRINCS_NEXUS_PATH_PREFIXES.some((pre) => path.startsWith(pre));
+    });
+
+  const refs = [
+    ...targets,
+    ...links.map((l) => (typeof l?.target === "string" ? l.target : "")),
+    ...pins.map((p) => (typeof p?.pin === "string" ? p.pin : "")),
+  ].filter(Boolean);
+  const refsNetNode = refs.some(
+    (r) => r === "IMP-net-node" || /^PIN-[A-Za-z0-9]+-net-node$/.test(r) || r.startsWith("COD-net-node-"),
+  );
+  const refsNetWallet =
+    refs.some(
+      (r) => r === "IMP-net-wallet" || /^PIN-[A-Za-z0-9]+-net-wallet$/.test(r) || r.startsWith("COD-net-wallet-"),
+    )
+    || /\bbdk-dev\b/i.test(`${f.title ?? ""} ${f.summary ?? ""} ${f.claim ?? ""} ${f.evidence ?? ""}`);
+
+  if (refsNetNode && !refsNetWallet && !hasShrincsNexus) {
+    const walletHaystack = [
+      f.title,
+      f.summary,
+      f.claim,
+      f.evidence,
+      ...targets,
+      ...pins.map((p) => `${p?.path ?? ""} ${p?.symbol ?? ""}`),
+    ]
+      .filter((x): x is string => typeof x === "string")
+      .join("\n");
+    const touchesCoreWallet =
+      pins.some((p) => normFindingPinPath(p?.path).startsWith("src/wallet/"))
+      || CORE_WALLET_RE.test(walletHaystack);
+    const hasCoreShrincsPin = pins.some((p) => {
+      const path = normFindingPinPath(p?.path);
+      return path.length > 0 && CORE_CONSENSUS_PIN_PREFIXES.some((pre) => path.startsWith(pre));
+    });
+    if (touchesCoreWallet || !hasCoreShrincsPin) return true;
+  }
+
+  return false;
+}
+
 function synthesize(ctx: Ctx, repo: RepoContent, requestId: string, actor: string): number {
   let n = 0;
   const dctx = deriveCtx(ctx);
   const q = ctx.policy.quorum;
   // One query for every finding (not one per finding): the open review and escalation tasks, by subject.
   const openRounds = new Map<string, { id: string; subject_round: number }[]>();
-  for (const t of all<{ id: string; subject: string; subject_round: number }>(ctx.db,
-    "SELECT id, subject, subject_round FROM tasks WHERE synthetic = 1 AND kind = 'finding-review' AND base_state = 'open' AND subject_round IS NOT NULL ORDER BY id")) {
+  for (const t of readAll<{ id: string; subject: string; subject_round: number }>(
+    ctx.db,
+    (sql) => sql`SELECT id, subject, subject_round FROM tasks WHERE synthetic = 1 AND kind = 'finding-review' AND base_state = 'open' AND subject_round IS NOT NULL ORDER BY id`,
+  )) {
     const list = openRounds.get(t.subject);
     if (list) list.push(t);
     else openRounds.set(t.subject, [t]);
@@ -538,42 +849,73 @@ function synthesize(ctx: Ctx, repo: RepoContent, requestId: string, actor: strin
     // is sent to a round whose reviews no longer count (issue 1563).
     if (out.review_round > 1) retireSupersededFindingRounds(ctx, f.id, out.review_round, openRounds, requestId, actor);
     const reviewPriority = typeof ctx.policy.dispatch.review_priority === "number" ? ctx.policy.dispatch.review_priority : 60;
+    const deprioritizedReviewPriority = typeof ctx.policy.dispatch.deprioritized_review_priority === "number"
+      ? ctx.policy.dispatch.deprioritized_review_priority
+      : 10;
+    const isDeprio = isDeprioritizedFindingForReview(f);
+    const effectiveReviewPrio = isDeprio ? deprioritizedReviewPriority : reviewPriority;
     if (out.state === "in-review" || out.state === "reopened") {
       n += ensureSynthetic(ctx, {
         kind: "finding-review", subject: f.id, round: out.review_round, title: `Review ${f.id} (round ${out.review_round})`,
         slots: (q.quorum[sev] ?? 2) + q.spare_review_slots, badgeSlots: badgeSlotAt(q, sev) ? 1 : 0,
         minTier: sev === "informational" || sev === "low" ? "T1" : "T2", track: "general", authors: f.authors ?? [], severity: sev,
-        targets: [f.id], baseline: f.baseline ?? repo.baselineCurrent, pins: pinIdsOf(f), priority: reviewPriority,
+        targets: [f.id], baseline: f.baseline ?? repo.baselineCurrent, pins: pinIdsOf(f), priority: effectiveReviewPrio,
       }, requestId, actor) ? 1 : 0;
     } else if (out.state === "escalated-review" || out.state === "contested") {
       n += ensureSynthetic(ctx, {
         kind: "finding-review", subject: `${f.id}${ESCALATION_SUFFIX}`, round: out.review_round, title: `Escalation review ${f.id} (round ${out.review_round})`,
         slots: q.escalation.extra_slots, badgeSlots: 0, minTier: q.escalation.slot_min_tier as Tier, track: "general",
-        authors: f.authors ?? [], severity: sev, targets: [f.id], baseline: f.baseline ?? repo.baselineCurrent, pins: pinIdsOf(f), priority: reviewPriority,
+        authors: f.authors ?? [], severity: sev, targets: [f.id], baseline: f.baseline ?? repo.baselineCurrent, pins: pinIdsOf(f), priority: effectiveReviewPrio,
       }, requestId, actor) ? 1 : 0;
     } else {
       // Decided: close open synthetic finding-review & escalation tasks only (never #second-look).
-      for (const t of all<{ id: string }>(ctx.db, "SELECT id FROM tasks WHERE synthetic = 1 AND subject IN (?, ?) AND base_state = 'open'", f.id, `${f.id}${ESCALATION_SUFFIX}`)) {
-        run(ctx.db, "UPDATE tasks SET base_state = 'done' WHERE id = ?", t.id);
+      const escalationSubject = `${f.id}${ESCALATION_SUFFIX}`;
+      for (const t of readAll<{ id: string }>(
+        ctx.db,
+        (sql) => sql`SELECT id FROM tasks WHERE synthetic = 1 AND subject IN ${sql.in([f.id, escalationSubject])} AND base_state = 'open'`,
+      )) {
+        writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'done' WHERE id = ${t.id}`);
         appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.state", object: t.id, prior_state: "open", new_state: "done", request_id: requestId, reason: SUBJECT_DECIDED });
       }
     }
   }
   const nodeReviews = repo.reviews;
+  // Reviews by subject, and the subjects that have an open review task, read once: the loops below visit every
+  // node and graveyard record, and almost all of them have neither.
+  const noReviews: typeof nodeReviews = [];
+  const reviewsBySubject = new Map<string, typeof nodeReviews>();
   for (const r of nodeReviews) {
-    const subj = repo.nodes.find((x) => x.data.id === r.data.subject) ?? repo.graveyard.find((x) => x.data.id === r.data.subject);
-    recordReviewHistory(ctx, r.data.authors?.[0], subj?.data.authors ?? [], r.data.subject, r.data.created, "repo");
+    const list = reviewsBySubject.get(r.data.subject);
+    if (list) list.push(r);
+    else reviewsBySubject.set(r.data.subject, [r]);
+  }
+  const reviewsOf = (id: string) => reviewsBySubject.get(id) ?? noReviews;
+  const openReviewSubjects = new Set(readAll<{ subject: string }>(
+    ctx.db,
+    (sql) => sql`SELECT DISTINCT subject FROM tasks WHERE synthetic = 1 AND kind IN ${sql.in(OBJECT_REVIEW_KINDS)} AND base_state = 'open' AND subject IS NOT NULL`,
+  ).map((t) => t.subject));
+  const closeReviewTasks = (id: string) => {
+    if (openReviewSubjects.has(id)) closeSubjectReviewTasks(ctx, id, requestId, actor);
+  };
+  const subjectAuthors = new Map<string, number[]>();
+  for (const x of repo.nodes) subjectAuthors.set(x.data.id, x.data.authors ?? []);
+  for (const x of repo.graveyard) if (!subjectAuthors.has(x.data.id)) subjectAuthors.set(x.data.id, x.data.authors ?? []);
+  for (const r of nodeReviews) {
+    recordReviewHistory(ctx, r.data.authors?.[0], subjectAuthors.get(r.data.subject) ?? [], r.data.subject, r.data.created, "repo");
   }
   for (const node of repo.nodes) {
     const id = node.data.id;
     if (typeof id !== "string") continue;
-    const status = deriveNodeStatus(node, nodeReviews.filter((r) => r.data.subject === id), dctx, undefined, repo.decisions);
+    const nodeRevs = reviewsOf(id);
+    const status = deriveNodeStatus(node, nodeRevs, dctx, undefined, repo.decisions);
+    const nodeRound = nodeRevs.length > 0 ? Math.max(...nodeRevs.map((r) => r.data.review_round ?? 1)) : 1;
+    const countedNodeRevs = classifyReviews(id, node.data.authors ?? [], nodeRevs, nodeRound, dctx).filter((r) => r.counted);
     markMatched(ctx, id, status === "accepted" ? "support" : status === "rejected" ? "refute" : null,
-      nodeReviews.filter((r) => r.data.subject === id && typeof r.data.authors?.[0] === "number").map((r) => ({ reviewer: r.data.authors?.[0] as number, verdict: r.data.verdict })));
+      countedNodeRevs.map((r) => ({ reviewer: r.reviewer, verdict: r.verdict })));
     // Decided (accepted or rejected, by reviews or by the automatic designation, ADR 0035) or deprecated: no review
     // task is made, and one made while the node was a draft is closed, as for a decided finding above.
     if (status !== "draft") {
-      closeSubjectReviewTasks(ctx, id, requestId, actor);
+      closeReviewTasks(id);
       continue;
     }
     reopenSubjectReviewTasks(ctx, id, requestId, actor);
@@ -592,14 +934,16 @@ function synthesize(ctx: Ctx, repo: RepoContent, requestId: string, actor: strin
     const required = g.data.kind === "null-result" && typeof nullResultRequired === "number"
       ? nullResultRequired
       : ((q.deliverables.object_reviews_required as number) ?? 2);
-    const reviews = nodeReviews.filter((r) => r.data.subject === g.data.id);
+    const reviews = reviewsOf(g.data.id);
     // Matched exactly as for a node (owner decision 2026-12-12, ADR 0032): the verdict agrees with the record's
     // derived status, so these reviews count for T3 and are paid `review_matched_object` (`matchedObjectReviews`).
     const status = deriveNodeStatus(g as RecordFile<CommonFrontMatter>, reviews, dctx, undefined, repo.decisions);
+    const grvRound = reviews.length > 0 ? Math.max(...reviews.map((r) => r.data.review_round ?? 1)) : 1;
+    const countedGrvRevs = classifyReviews(g.data.id, g.data.authors ?? [], reviews, grvRound, dctx).filter((r) => r.counted);
     markMatched(ctx, g.data.id, status === "accepted" ? "support" : status === "rejected" ? "refute" : null,
-      reviews.filter((r) => typeof r.data.authors?.[0] === "number").map((r) => ({ reviewer: r.data.authors?.[0] as number, verdict: r.data.verdict })));
+      countedGrvRevs.map((r) => ({ reviewer: r.reviewer, verdict: r.verdict })));
     if (required <= 0 || reviews.length >= required) {
-      closeSubjectReviewTasks(ctx, g.data.id, requestId, actor);
+      closeReviewTasks(g.data.id);
       continue;
     }
     reopenSubjectReviewTasks(ctx, g.data.id, requestId, actor);
@@ -633,7 +977,7 @@ function retireSupersededFindingRounds(ctx: Ctx, findingId: string, currentRound
   for (const subject of [findingId, `${findingId}${ESCALATION_SUFFIX}`]) {
     for (const t of open.get(subject) ?? []) {
       if (t.subject_round >= currentRound) continue;
-      run(ctx.db, "UPDATE tasks SET base_state = 'retired' WHERE id = ?", t.id);
+      writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'retired' WHERE id = ${t.id}`);
       appendAudit(ctx.db, {
         at: iso(ctx.now()), actor, op: "task.state", object: t.id, prior_state: "open", new_state: "retired", request_id: requestId,
         reason: ROUND_SUPERSEDED, data: { subject: findingId, task_subject: subject, prior_round: t.subject_round, current_round: currentRound },
@@ -642,7 +986,7 @@ function retireSupersededFindingRounds(ctx: Ctx, findingId: string, currentRound
   }
 }
 /** The synthetic review kinds whose subject is a graph node, a deliverable or a graveyard record (round 1, subject = its ID). */
-const OBJECT_REVIEW_KINDS = "('object-review', 'statement-check')";
+const OBJECT_REVIEW_KINDS: readonly string[] = ["object-review", "statement-check"];
 
 /**
  * Close the open review task of a node or graveyard record that needs no more reviews, so its free slots are no
@@ -651,8 +995,11 @@ const OBJECT_REVIEW_KINDS = "('object-review', 'statement-check')";
  * suffixed subject and are not matched.
  */
 function closeSubjectReviewTasks(ctx: Ctx, subject: string, requestId: string, actor: string): void {
-  for (const t of all<{ id: string }>(ctx.db, `SELECT id FROM tasks WHERE synthetic = 1 AND kind IN ${OBJECT_REVIEW_KINDS} AND subject = ? AND base_state = 'open'`, subject)) {
-    run(ctx.db, "UPDATE tasks SET base_state = 'done' WHERE id = ?", t.id);
+  for (const t of readAll<{ id: string }>(
+    ctx.db,
+    (sql) => sql`SELECT id FROM tasks WHERE synthetic = 1 AND kind IN ${sql.in(OBJECT_REVIEW_KINDS)} AND subject = ${subject} AND base_state = 'open'`,
+  )) {
+    writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'done' WHERE id = ${t.id}`);
     appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.state", object: t.id, prior_state: "open", new_state: "done", request_id: requestId, reason: SUBJECT_DECIDED, data: { subject } });
   }
 }
@@ -663,16 +1010,22 @@ function closeSubjectReviewTasks(ctx: Ctx, subject: string, requestId: string, a
  * subject has one review task per round. Only tasks closed by `closeSubjectReviewTasks` are reopened.
  */
 function reopenSubjectReviewTasks(ctx: Ctx, subject: string, requestId: string, actor: string): void {
-  for (const t of all<{ id: string }>(ctx.db, `SELECT id FROM tasks WHERE synthetic = 1 AND kind IN ${OBJECT_REVIEW_KINDS} AND subject = ? AND base_state = 'done'`, subject)) {
+  for (const t of readAll<{ id: string }>(
+    ctx.db,
+    (sql) => sql`SELECT id FROM tasks WHERE synthetic = 1 AND kind IN ${sql.in(OBJECT_REVIEW_KINDS)} AND subject = ${subject} AND base_state = 'done'`,
+  )) {
     if (!closedAsDecided(ctx, t.id)) continue;
-    run(ctx.db, "UPDATE tasks SET base_state = 'open' WHERE id = ?", t.id);
+    writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'open' WHERE id = ${t.id}`);
     appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.state", object: t.id, prior_state: "done", new_state: "open", request_id: requestId, reason: SUBJECT_UNDECIDED, data: { subject } });
   }
 }
 
 /** Whether the task's last recorded state change is the import closing it for a decided subject. */
 export function closedAsDecided(ctx: Ctx, taskId: string): boolean {
-  return get<{ reason: string | null }>(ctx.db, "SELECT reason FROM audit WHERE object = ? AND op = 'task.state' ORDER BY seq DESC LIMIT 1", taskId)?.reason === SUBJECT_DECIDED;
+  return readOne<{ reason: string | null }>(
+    ctx.db,
+    (sql) => sql`SELECT reason FROM audit WHERE object = ${taskId} AND op = 'task.state' ORDER BY seq DESC LIMIT 1`,
+  )?.reason === SUBJECT_DECIDED;
 }
 
 /**
@@ -680,6 +1033,9 @@ export function closedAsDecided(ctx: Ctx, taskId: string): boolean {
  * synthetic lead-research task whose subject is the derived lead ID. `subject_authors` holds the askers, who cannot
  * claim it (`independence:own-question` in eligibleFor). Promoted or vanished follow-ups close their open task.
  */
+export const FOLLOW_UP_REMOVED = "follow-up-promoted-or-removed";
+export const FOLLOW_UP_RESTORED = "follow-up-restored";
+
 function synthesizeFollowUps(ctx: Ctx, repo: RepoContent, requestId: string, actor: string): number {
   const pol = followUpPolicy(ctx.policy);
   const all_ = deriveFollowUps(repo);
@@ -687,17 +1043,45 @@ function synthesizeFollowUps(ctx: Ctx, repo: RepoContent, requestId: string, act
   const keep = new Set(want.map((d) => d.id));
   let n = 0;
   for (const d of want) {
-    n += ensureSynthetic(ctx, {
+    const created = ensureSynthetic(ctx, {
       kind: "lead-research", subject: d.id, round: 1, title: `Follow-up: ${d.id}`, slots: pol.auto_task_slots, badgeSlots: 0,
       minTier: "T1", track: "general", authors: d.credited, severity: d.severity_guess, targets: d.targets, baseline: repo.baselineCurrent,
       scope: `Research the follow-up question ${d.id} (raised in ${d.source}; text on /questions/ and in the MCP list_follow_ups tool, untrusted contributor data). Follow protocol/templates/lead-research.md. The asker cannot claim this task.`,
       deliverable: "A finding (findings/<FND>/finding.md) or a null result (graveyard/GRV-<id>.md) answering the question",
-    }, requestId, actor) ? 1 : 0;
+    }, requestId, actor);
+    if (created) {
+      n++;
+      continue;
+    }
+    const existing = readOne<{ id: string; kind: string; base_state: string }>(
+      ctx.db,
+      (sql) => sql`SELECT id, kind, base_state FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ${d.id} AND subject_round = 1`,
+    );
+    if (existing && existing.base_state === "done") {
+      const lastReason = readOne<{ reason: string | null }>(
+        ctx.db,
+        (sql) => sql`SELECT reason FROM audit WHERE object = ${existing.id} AND op = 'task.state' ORDER BY seq DESC LIMIT 1`,
+      )?.reason;
+      if (lastReason === FOLLOW_UP_REMOVED && answerOf(ctx, existing) === null) {
+        const backlog = placeNewTask(ctx, { kind: "lead-research", synthetic: 1, subject: d.id, slots: pol.auto_task_slots });
+        const restoredSlots = Math.max(pol.auto_task_slots, 1);
+        writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'open', slots = ${restoredSlots}, backlog = ${backlog} WHERE id = ${existing.id}`);
+        appendAudit(ctx.db, {
+          at: iso(ctx.now()), actor, op: "task.state", object: existing.id, prior_state: "done", new_state: "open",
+          request_id: requestId, reason: FOLLOW_UP_RESTORED, data: { subject: d.id, backlog: backlog === 1 },
+        });
+        n++;
+      }
+    }
   }
-  for (const t of all<{ id: string; subject: string }>(ctx.db, "SELECT id, subject FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject LIKE ? AND base_state = 'open'", `${FOLLOW_UP_SUBJECT_PREFIX}%`)) {
+  const followUpLike = `${FOLLOW_UP_SUBJECT_PREFIX}%`;
+  for (const t of readAll<{ id: string; subject: string }>(
+    ctx.db,
+    (sql) => sql`SELECT id, subject FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject LIKE ${followUpLike} AND base_state = 'open'`,
+  )) {
     if (keep.has(t.subject)) continue;
-    run(ctx.db, "UPDATE tasks SET base_state = 'done' WHERE id = ?", t.id);
-    appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.state", object: t.id, prior_state: "open", new_state: "done", request_id: requestId, reason: "follow-up-promoted-or-removed" });
+    writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'done' WHERE id = ${t.id}`);
+    appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.state", object: t.id, prior_state: "open", new_state: "done", request_id: requestId, reason: FOLLOW_UP_REMOVED, data: { subject: t.subject } });
   }
   return n;
 }
@@ -746,7 +1130,13 @@ function answerIndex(repo: RepoContent): AnswerIndex {
     if (typeof task === "string" && task.startsWith("TASK-")) idx.taskOf.set(id, task);
     if (Array.isArray(authors)) idx.authorsOf.set(id, authors.filter((x): x is number => typeof x === "number"));
   };
-  for (const g of repo.graveyard) add(g.data.id, g.data.subject, g.data.lease, g.data.authors);
+  for (const g of repo.graveyard) {
+    add(g.data.id, g.data.subject, g.data.lease, g.data.authors);
+    if (typeof g.data.task === "string" && g.data.task.startsWith("TASK-")) {
+      put(idx.byTask, g.data.task, g.data.id);
+      idx.taskOf.set(g.data.id, g.data.task);
+    }
+  }
   for (const b of repo.findings) if (!b.withdrawal) add(b.finding.data.id, b.finding.data.task, b.finding.data.lease, b.finding.data.authors);
   for (const c of repo.coverage) add(c.data.id, c.data.task, c.data.lease, c.data.authors);
   answerIndexes.set(repo, idx);
@@ -790,26 +1180,66 @@ interface AnsweredDupCache {
 const answeredDupCaches = new WeakMap<Db, AnsweredDupCache>();
 
 const isSourcingTask = (t: { synthetic: number; subject: string | null }): boolean =>
-  t.synthetic === 1 && !!t.subject?.endsWith("#sourcing");
+  t.synthetic === 1 && (!!t.subject?.endsWith("#sourcing") || !!t.subject?.endsWith("#misalignment"));
 
 function answeredPolicyKey(ctx: Ctx, strictKinds: readonly string[]): string {
   const pol = followUpPolicy(ctx.policy);
   return `${strictKinds.join(",")}|${pol.min_tokens}|${pol.similarity}`;
 }
 
-function addToKindIndex(
+const followUpTextCache = new WeakMap<RepoContent, Map<string, string[]>>();
+
+function followUpTextsBySubject(repo: RepoContent): Map<string, string[]> {
+  let cached = followUpTextCache.get(repo);
+  if (cached) return cached;
+  cached = new Map();
+  for (const d of deriveFollowUps(repo)) {
+    const texts = [d.title, d.question].filter((s): s is string => typeof s === "string" && s.length > 0);
+    cached.set(d.id, texts);
+  }
+  followUpTextCache.set(repo, cached);
+  return cached;
+}
+
+/**
+ * Semantic texts used for duplicate-work screening on a task (`#28844`, `#28448`, `#27745`).
+ * Synthetic `LEAD-auto-*` and `ASK-*`/`IMN-*` tasks store placeholder display titles (`"Follow-up: LEAD-auto-..."`,
+ * `"Question: ASK-..."`) for envelope safety, so duplicate checks must compare their underlying follow-up/question text
+ * rather than matching unrelated sibling tasks on their shared placeholder tokens.
+ */
+export function taskDuplicateTexts(
+  ctx: Ctx,
+  t: Pick<TaskRow, "title" | "synthetic" | "subject" | "kind">,
+): string[] {
+  if (t.synthetic === 1 && t.kind === "lead-research" && typeof t.subject === "string") {
+    if (LEAD_AUTO_ID.test(t.subject)) {
+      return ctx.repo ? (followUpTextsBySubject(ctx.repo).get(t.subject) ?? []) : [];
+    }
+    if (/^(?:ASK|IMN)-\d+#(?:question|focus)$/.test(t.subject)) {
+      const entryId = t.subject.split("#")[0] as string;
+      const row = readOne<{ body: string }>(ctx.db, (sql) => sql`SELECT body FROM implementer_entries WHERE id = ${entryId}`);
+      if (!row?.body) return [];
+      const parts = row.body.split(/\n\s*\n/).map((s) => s.trim()).filter(Boolean);
+      return parts.length > 1 ? [parts[0]!, parts.slice(1).join(" ")] : parts;
+    }
+  }
+  return [t.title];
+}
+
+function addTextsToKindIndex(
   ctx: Ctx,
   byKind: Map<string, TitleIndex<"answered">>,
   kind: string,
   id: string,
-  title: string,
+  texts: readonly string[],
 ): void {
+  if (texts.length === 0) return;
   let idx = byKind.get(kind);
   if (!idx) {
     idx = new TitleIndex<"answered">(ctx.policy);
     byKind.set(kind, idx);
   }
-  idx.add(id, title, "answered");
+  for (const text of texts) idx.add(id, text, "answered");
 }
 
 function warmAnsweredDuplicateCache(
@@ -828,11 +1258,11 @@ function warmAnsweredDuplicateCache(
     indexed.add(id);
     const t = byId.get(id);
     if (t) {
-      if (strictSet.has(t.kind) && !isSourcingTask(t)) addToKindIndex(ctx, byKind, t.kind, t.id, t.title);
+      if (strictSet.has(t.kind) && !isSourcingTask(t)) addTextsToKindIndex(ctx, byKind, t.kind, t.id, taskDuplicateTexts(ctx, t));
       continue;
     }
     const meta = repoMeta?.get(id);
-    if (meta && strictSet.has(meta.kind)) addToKindIndex(ctx, byKind, meta.kind, id, meta.title);
+    if (meta && strictSet.has(meta.kind)) addTextsToKindIndex(ctx, byKind, meta.kind, id, [meta.title]);
   }
   answeredDupCaches.set(ctx.db, { policyKey: answeredPolicyKey(ctx, strictKinds), strictSet, indexed, byKind });
 }
@@ -847,7 +1277,7 @@ function noteAnsweredDuplicate(ctx: Ctx, t: Pick<TaskRow, "id" | "kind" | "title
   }
   if (cache.indexed.has(t.id)) return;
   cache.indexed.add(t.id);
-  if (cache.strictSet.has(t.kind) && !isSourcingTask(t)) addToKindIndex(ctx, cache.byKind, t.kind, t.id, t.title);
+  if (cache.strictSet.has(t.kind) && !isSourcingTask(t)) addTextsToKindIndex(ctx, cache.byKind, t.kind, t.id, taskDuplicateTexts(ctx, t));
 }
 
 /**
@@ -891,13 +1321,13 @@ export function answeredDuplicateIndex(
       const act = activeById?.get(id);
       if (act) {
         cache.indexed.add(id);
-        if (cache.strictSet.has(act.kind) && !isSourcingTask(act)) addToKindIndex(ctx, cache.byKind, act.kind, act.id, act.title);
+        if (cache.strictSet.has(act.kind) && !isSourcingTask(act)) addTextsToKindIndex(ctx, cache.byKind, act.kind, act.id, taskDuplicateTexts(ctx, act));
         continue;
       }
       const meta = repoMeta?.get(id);
       if (meta) {
         cache.indexed.add(id);
-        if (cache.strictSet.has(meta.kind)) addToKindIndex(ctx, cache.byKind, meta.kind, id, meta.title);
+        if (cache.strictSet.has(meta.kind)) addTextsToKindIndex(ctx, cache.byKind, meta.kind, id, [meta.title]);
         continue;
       }
       if (!id.startsWith("TASK-")) {
@@ -907,13 +1337,12 @@ export function answeredDuplicateIndex(
       dbMissing.push(id);
     }
     if (dbMissing.length > 0) {
-      const marks = strictKinds.map(() => "?").join(",");
-      for (const r of all<{ id: string; kind: string; title: string; synthetic: number; subject: string | null }>(
+      const missingJson = JSON.stringify(dbMissing);
+      for (const r of readAll<{ id: string; kind: string; title: string; synthetic: number; subject: string | null }>(
         ctx.db,
-        `SELECT id, kind, title, synthetic, subject FROM tasks WHERE id IN (SELECT value FROM json_each(?)) AND kind IN (${marks}) ORDER BY id`,
-        JSON.stringify(dbMissing), ...strictKinds,
+        (sql) => sql`SELECT id, kind, title, synthetic, subject FROM tasks WHERE id IN (SELECT value FROM json_each(${missingJson})) AND kind IN ${sql.in(strictKinds)} ORDER BY id`,
       )) {
-        if (!isSourcingTask(r)) addToKindIndex(ctx, cache.byKind, r.kind, r.id, r.title);
+        if (!isSourcingTask(r)) addTextsToKindIndex(ctx, cache.byKind, r.kind, r.id, taskDuplicateTexts(ctx, r));
       }
       for (const id of dbMissing) cache.indexed.add(id);
     }
@@ -945,7 +1374,7 @@ export function answerOf(ctx: Ctx, t: Pick<TaskRow, "id" | "kind">): Answer | nu
   if (!answerableKinds(ctx).includes(t.kind)) return null;
   const idx = ctx.repo ? answerIndex(ctx.repo) : null;
   const records = new Set<string>(idx?.byTask.get(t.id) ?? []);
-  for (const { id } of all<{ id: string }>(ctx.db, "SELECT id FROM leases WHERE task = ?", t.id)) {
+  for (const { id } of readAll<{ id: string }>(ctx.db, (sql) => sql`SELECT id FROM leases WHERE task = ${t.id}`)) {
     for (const r of idx?.byLease.get(id) ?? []) {
       const explicit = idx?.taskOf.get(r);
       if (!explicit || explicit === t.id) records.add(r);
@@ -956,24 +1385,30 @@ export function answerOf(ctx: Ctx, t: Pick<TaskRow, "id" | "kind">): Answer | nu
     const l = idx?.leaseOf.get(r);
     if (l) leases.add(l);
   }
-  for (const { lease } of all<{ lease: string }>(ctx.db,
-    `SELECT DISTINCT s.lease FROM submissions s JOIN leases l ON l.id = s.lease JOIN prs p ON p.pr = s.pr
-     WHERE l.task = ? AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND p.state = 'merged'
+  for (const { lease } of readAll<{ lease: string }>(
+    ctx.db,
+    (sql) => sql`SELECT DISTINCT s.lease FROM submissions s JOIN leases l ON l.id = s.lease JOIN prs p ON p.pr = s.pr
+     WHERE l.task = ${t.id} AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND p.state = 'merged'
      UNION
      SELECT DISTINCT p.lease AS lease FROM prs p JOIN leases l ON l.id = p.lease
-     WHERE l.task = ? AND p.state = 'merged'`, t.id, t.id)) leases.add(lease);
+     WHERE l.task = ${t.id} AND p.state = 'merged'`,
+  )) leases.add(lease);
   if (records.size === 0 && leases.size === 0) return null;
   const list = [...leases];
-  const marks = list.map(() => "?").join(",");
   const prMerged = list.length
-    ? get<{ m: string | null }>(ctx.db,
-        `SELECT MIN(m) AS m FROM (
-           SELECT p.updated_at AS m FROM submissions s JOIN prs p ON p.pr = s.pr WHERE p.state = 'merged' AND s.lease IN (${marks})
+    ? readOne<{ m: string | null }>(
+        ctx.db,
+        (sql) => sql`SELECT MIN(m) AS m FROM (
+           SELECT p.updated_at AS m FROM submissions s JOIN prs p ON p.pr = s.pr WHERE p.state = 'merged' AND s.lease IN ${sql.in(list)}
            UNION ALL
-           SELECT p.updated_at AS m FROM prs p WHERE p.state = 'merged' AND p.lease IN (${marks})
-         )`, ...list, ...list)?.m ?? null
+           SELECT p.updated_at AS m FROM prs p WHERE p.state = 'merged' AND p.lease IN ${sql.in(list)}
+         )`,
+      )?.m ?? null
     : null;
-  const seen = get<{ at: string }>(ctx.db, "SELECT at FROM audit WHERE object = ? AND op = 'task.answered' ORDER BY seq DESC LIMIT 1", t.id)?.at ?? null;
+  const seen = readOne<{ at: string }>(
+    ctx.db,
+    (sql) => sql`SELECT at FROM audit WHERE object = ${t.id} AND op = 'task.answered' ORDER BY seq DESC LIMIT 1`,
+  )?.at ?? null;
   const merged_at = prMerged && seen ? (prMerged < seen ? prMerged : seen) : (prMerged ?? seen);
   return { records: [...records].sort(), leases: list.sort(), merged_at };
 }
@@ -985,18 +1420,16 @@ export function answerOf(ctx: Ctx, t: Pick<TaskRow, "id" | "kind">): Answer | nu
  */
 export function hasPendingAnswer(ctx: Ctx, t: Pick<TaskRow, "id" | "kind">): boolean {
   if (!answerableKinds(ctx).includes(t.kind)) return false;
-  return !!get<{ n: number }>(
+  return !!readOne<{ n: number }>(
     ctx.db,
-    `SELECT 1 AS n FROM submissions s
+    (sql) => sql`SELECT 1 AS n FROM submissions s
      JOIN leases l ON l.id = s.lease
      LEFT JOIN prs p ON p.pr = s.pr
-     WHERE l.task = ? AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') = 'open'
+     WHERE l.task = ${t.id} AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') = 'open'
      LIMIT 1`,
-    t.id,
-  ) || !!get<{ n: number }>(
+  ) || !!readOne<{ n: number }>(
     ctx.db,
-    "SELECT 1 AS n FROM leases l JOIN prs p ON p.lease = l.id WHERE l.task = ? AND p.state = 'open' LIMIT 1",
-    t.id,
+    (sql) => sql`SELECT 1 AS n FROM leases l JOIN prs p ON p.lease = l.id WHERE l.task = ${t.id} AND p.state = 'open' LIMIT 1`,
   );
 }
 
@@ -1011,7 +1444,11 @@ export function answeredOrPendingTaskIds(ctx: Ctx): { answered: Set<string>; pen
   if (idx) {
     for (const tid of idx.byTask.keys()) answered.add(tid);
     if (idx.byLease.size > 0) {
-      for (const r of all<{ id: string; task: string }>(ctx.db, "SELECT id, task FROM leases")) {
+      const leaseIdsJson = JSON.stringify([...idx.byLease.keys()]);
+      for (const r of readAll<{ id: string; task: string }>(
+        ctx.db,
+        (sql) => sql`SELECT id, task FROM leases WHERE id IN (SELECT value FROM json_each(${leaseIdsJson}))`,
+      )) {
         const recs = idx.byLease.get(r.id);
         if (!recs) continue;
         for (const rec of recs) {
@@ -1021,20 +1458,29 @@ export function answeredOrPendingTaskIds(ctx: Ctx): { answered: Set<string>; pen
       }
     }
   }
-  for (const r of all<{ task: string; pstate: string; closing: number; finding_id: string | null }>(
+  // Preserve node:sqlite's range error when reading an unsafe closing integer, even without a finding.
+  const subRows = runSqlRead(
     ctx.db,
-    `SELECT l.task, COALESCE(p.state, 'open') AS pstate, s.closing, s.finding_id
-     FROM submissions s
-     JOIN leases l ON l.id = s.lease
-     LEFT JOIN prs p ON p.pr = s.pr
-     WHERE COALESCE(p.state, 'open') IN ('open', 'merged')`,
-  )) {
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ task: string; pstate: string; closing: number; finding_id: string | null }>`SELECT l.task, COALESCE(p.state, 'open') AS pstate, s.closing, s.finding_id
+       FROM submissions s
+       JOIN leases l ON l.id = s.lease
+       LEFT JOIN prs p ON p.pr = s.pr
+       WHERE (s.closing = 1 OR s.finding_id IS NOT NULL
+              OR (typeof(s.closing) = 'integer' AND s.closing NOT BETWEEN -9007199254740991 AND 9007199254740991))
+         AND COALESCE(p.state, 'open') IN ('open', 'merged')`;
+    }).pipe(
+      Effect.mapError((error) => (SqlError.isSqlError(error) && error.reason.cause instanceof Error ? error.reason.cause : error)),
+    ),
+  );
+  for (const r of subRows) {
     if (r.pstate === "merged" && (r.closing === 1 || r.finding_id !== null)) answered.add(r.task);
     else if (r.pstate === "open" && (r.closing === 1 || r.finding_id !== null)) pending.add(r.task);
   }
-  for (const r of all<{ task: string; state: string }>(
+  for (const r of readAll<{ task: string; state: string }>(
     ctx.db,
-    "SELECT DISTINCT l.task, p.state FROM prs p JOIN leases l ON l.id = p.lease WHERE p.state IN ('open', 'merged')",
+    (sql) => sql`SELECT DISTINCT l.task, p.state FROM prs p JOIN leases l ON l.id = p.lease WHERE p.state IN ('open', 'merged')`,
   )) {
     if (r.state === "merged") answered.add(r.task);
     else pending.add(r.task);
@@ -1065,37 +1511,98 @@ export function singleAnswerKinds(ctx: Ctx): string[] {
  * when the lease expires or is released without a submission, or the pull request closes unmerged. Review kinds are
  * never listed: they need several independent holders (quorum). Leases already active are not touched.
  */
-export function withheld(ctx: Ctx, t: Pick<TaskRow, "id" | "kind">): Withheld | null {
-  if (!singleAnswerKinds(ctx).includes(t.kind)) return null;
+export function withheld(
+  ctx: Ctx,
+  t: Pick<TaskRow, "id" | "kind"> & Partial<Pick<TaskRow, "synthetic" | "subject">>,
+  opts: { excludeReservationHolder?: number; nowIso?: string } = {},
+): Withheld | null {
+  const nowIso = opts.nowIso ?? iso(ctx.now());
+  const excludeHolder = opts.excludeReservationHolder ?? -1;
+  const reservedByOther = readOne<{ x: number }>(
+    ctx.db,
+    (sql) => sql`SELECT 1 AS x FROM lease_reservations
+      WHERE task = ${t.id} AND state = 'pending' AND expires_at > ${nowIso}
+        AND (${excludeHolder} < 0 OR holder != ${excludeHolder}) LIMIT 1`,
+  );
+  if (!singleAnswerKinds(ctx).includes(t.kind)) {
+    return reservedByOther ? "in-progress" : null;
+  }
+  const row = t.synthetic !== undefined ? t : taskRow(ctx, t.id);
+  if (isMisalignmentTask(row)) return null;
   if (answerOf(ctx, t) !== null) return "answered";
-  if (get(ctx.db,
-    `SELECT 1 AS x FROM leases l JOIN submissions s ON s.lease = l.id LEFT JOIN prs p ON p.pr = s.pr
-     WHERE l.task = ? AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') = 'open' LIMIT 1`, t.id)
-    || get(ctx.db, "SELECT 1 AS x FROM leases l JOIN prs p ON p.lease = l.id WHERE l.task = ? AND p.state = 'open' LIMIT 1", t.id)) return "answer-in-review";
-  if (get(ctx.db, "SELECT 1 AS x FROM leases WHERE task = ? AND state = 'active' LIMIT 1", t.id)) return "in-progress";
+  if (readOne<{ x: number }>(
+    ctx.db,
+    (sql) => sql`SELECT 1 AS x FROM leases l JOIN submissions s ON s.lease = l.id LEFT JOIN prs p ON p.pr = s.pr
+     WHERE l.task = ${t.id} AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') = 'open' LIMIT 1`,
+  ) || readOne<{ x: number }>(
+    ctx.db,
+    (sql) => sql`SELECT 1 AS x FROM leases l JOIN prs p ON p.lease = l.id WHERE l.task = ${t.id} AND p.state = 'open' LIMIT 1`,
+  )) return "answer-in-review";
+  if (reservedByOther || readOne<{ x: number }>(
+    ctx.db,
+    (sql) => sql`SELECT 1 AS x FROM leases WHERE task = ${t.id} AND state = 'active' LIMIT 1`,
+  )) return "in-progress";
   return null;
 }
 
 /**
  * `withheld` for every task at once, for the dispatch loop: the tasks with a merged answer, with an answer waiting in
- * an open pull request, and with an active holder. Same conditions as `withheld`; the caller applies them only to
- * `singleAnswerKinds`. Pass `pre` from `answeredOrPendingTaskIds(ctx)` to avoid running those queries twice.
+ * an open pull request, and with an active holder (or a live 3-minute reservation).
  */
 export function withheldSets(
   ctx: Ctx,
   pre?: { answered: Set<string>; pending: Set<string> },
-): { answered: Set<string>; inReview: Set<string>; held: Set<string> } {
+): { answered: Set<string>; inReview: Set<string>; held: Set<string>; reserved: Set<string> } {
   const { answered, pending } = pre ?? answeredOrPendingTaskIds(ctx);
-  const held = new Set(all<{ task: string }>(ctx.db, "SELECT DISTINCT task FROM leases WHERE state = 'active'").map((r) => r.task));
-  return { answered, inReview: pending, held };
+  const nowIso = iso(ctx.now());
+  const held = new Set(readAll<{ task: string }>(ctx.db, (sql) => sql`SELECT DISTINCT task FROM leases WHERE state = 'active'`).map((r) => r.task));
+  const reserved = new Set(
+    readAll<{ task: string }>(
+      ctx.db,
+      (sql) => sql`SELECT DISTINCT task FROM lease_reservations WHERE state = 'pending' AND expires_at > ${nowIso}`,
+    ).map((r) => r.task),
+  );
+  for (const tid of reserved) held.add(tid);
+  return { answered, inReview: pending, held, reserved };
+}
+
+/** Direct human-asked swarm questions (`ASK-*#question` not produced by a `#sourcing` batch). */
+export function isDirectAskedQuestion(ctx: Ctx, t: Pick<TaskRow, "synthetic" | "subject">): boolean {
+  if (t.synthetic !== 1 || !t.subject?.endsWith("#question")) return false;
+  const entryId = t.subject.slice(0, -"#question".length);
+  const row = readOne<{ subject: string }>(
+    ctx.db,
+    (sql) => sql`SELECT subject FROM implementer_entries WHERE id = ${entryId} LIMIT 1`,
+  );
+  return !!row && !row.subject.startsWith("sourcing:");
+}
+
+/**
+ * 2-hour `/leases/next`-only anti-snipe window on newly asked human questions (`policy/dispatch.yaml question_pick_delay_minutes`).
+ * Returns `{ unlockAt, retryAfterSeconds }` while the question is still within its queue-only head start, or `null` once pickable.
+ */
+export function questionPickEmbargo(
+  ctx: Ctx,
+  t: Pick<TaskRow, "synthetic" | "subject" | "available_at">,
+  now: Date = ctx.now(),
+): { unlockAt: string; retryAfterSeconds: number } | null {
+  const delayMin = Number((ctx.policy.dispatch as { question_pick_delay_minutes?: unknown }).question_pick_delay_minutes ?? 0);
+  if (!(delayMin > 0) || !isDirectAskedQuestion(ctx, t)) return null;
+  const availMs = Date.parse(t.available_at);
+  if (!Number.isFinite(availMs)) return null;
+  const unlockMs = availMs + delayMin * MIN;
+  if (now.getTime() >= unlockMs) return null;
+  return {
+    unlockAt: iso(new Date(unlockMs)),
+    retryAfterSeconds: Math.max(1, Math.ceil((unlockMs - now.getTime()) / 1000)),
+  };
 }
 
 /** The retire rule of a task's latest `task.state` entry if it was retired as answered, or null otherwise. */
 function lastAnsweredRetireRule(ctx: Ctx, taskId: string): string | null {
-  const row = get<{ reason: string | null; data: string | null }>(
+  const row = readOne<{ reason: string | null; data: string | null }>(
     ctx.db,
-    "SELECT reason, data FROM audit WHERE object = ? AND op = 'task.state' ORDER BY seq DESC LIMIT 1",
-    taskId,
+    (sql) => sql`SELECT reason, data FROM audit WHERE object = ${taskId} AND op = 'task.state' ORDER BY seq DESC LIMIT 1`,
   );
   if (row?.reason !== ANSWERED_RETIRED) return null;
   return parseJson<{ rule?: string }>(row.data ?? "{}", {}).rule ?? "answered-merged";
@@ -1113,6 +1620,47 @@ function retireAfter(ctx: Ctx): number {
   return Number.isInteger(n) && n >= 0 ? n : ANSWERED_RETIRE_AFTER_DEFAULT;
 }
 
+/** Retire rule (audit `task.state` data) of a question closed because enough people found it already answered elsewhere. */
+export const ALREADY_REPORTED_UNLINKED = "already-reported-unlinked";
+
+/**
+ * `dispatch.already_reported_retire_after`: how many different people must release an unanswered question as
+ * already-reported before it is closed (issue 5301). Absent, 0 or not a positive integer: the rule is off.
+ */
+export function alreadyReportedRetireAfter(ctx: Ctx): number {
+  const n = Number(ctx.policy.dispatch.already_reported_retire_after);
+  return Number.isInteger(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Why an open question with no answer linked to it is retired now, or null (issue 5301). The answered check is keyed
+ * on the task ID (`answerIndex`), so a question answered by a record that names another task, or no task, stays
+ * unanswered for the API: every person who is handed it finds the answer on `main` and releases it as
+ * already-reported, and `no_reoffer_release_reasons` spares only that person the repeat. Once
+ * `dispatch.already_reported_retire_after` different people have said so, the task is closed. Only `ANSWERABLE_KINDS`
+ * (questions), never a question-sourcing task (it has its own rule, `replenish.close_after_declined`), and never
+ * while someone holds the task or an answer to it waits in an open pull request: that work is let finish, and the
+ * next release or import checks again. Releases from before the task was last reopened (`answer-reverted`) do not
+ * count: they were about an answer that has since left `main`.
+ */
+function unlinkedRetireRule(ctx: Ctx, t: TaskRow): { rule: string; already_reported_by: number; leases: string[] } | null {
+  const target = alreadyReportedRetireAfter(ctx);
+  if (target === 0 || !ANSWERABLE_KINDS.includes(t.kind) || isSourcingTask(t)) return null;
+  const reopened = readOne<{ at: string }>(
+    ctx.db,
+    (sql) => sql`SELECT at FROM audit WHERE object = ${t.id} AND op = 'task.state' AND reason = ${ANSWER_REVERTED} ORDER BY seq DESC LIMIT 1`,
+  )?.at ?? "";
+  const rows = readAll<{ id: string; holder: number }>(
+    ctx.db,
+    (sql) => sql`SELECT id, holder FROM leases WHERE task = ${t.id} AND state = 'released' AND release_reason = 'already-reported' AND COALESCE(ended_at, '') > ${reopened} ORDER BY issued_at, id`,
+  );
+  const people = new Set(rows.map((r) => r.holder));
+  if (people.size < target) return null;
+  if (readOne<{ x: number }>(ctx.db, (sql) => sql`SELECT 1 AS x FROM leases WHERE task = ${t.id} AND state = 'active' LIMIT 1`)) return null;
+  if (hasPendingAnswer(ctx, t) || readOne<{ x: number }>(ctx.db, (sql) => sql`SELECT 1 AS x FROM leases l JOIN prs p ON p.lease = l.id WHERE l.task = ${t.id} AND p.state = 'open' LIMIT 1`)) return null;
+  return { rule: ALREADY_REPORTED_UNLINKED, already_reported_by: people.size, leases: rows.map((r) => r.id) };
+}
+
 /**
  * Why an answered open task is retired now, or null: immediately when `dispatch.answered_retire_after` is 0, once
  * at least `dispatch.answered_retire_after` distinct people released it as already-reported after the answer merged,
@@ -1121,8 +1669,10 @@ function retireAfter(ctx: Ctx): number {
 function retireRule(ctx: Ctx, t: TaskRow, ans: Answer): { rule: string; already_reported_by: number } | null {
   const target = retireAfter(ctx);
   if (target === 0) return { rule: "answered-merged", already_reported_by: 0 };
-  const rows = all<{ id: string; slot: number; holder: number; state: string; release_reason: string | null; ended_at: string | null }>(ctx.db,
-    "SELECT id, slot, holder, state, release_reason, ended_at FROM leases WHERE task = ? ORDER BY issued_at, id", t.id);
+  const rows = readAll<{ id: string; slot: number; holder: number; state: string; release_reason: string | null; ended_at: string | null }>(
+    ctx.db,
+    (sql) => sql`SELECT id, slot, holder, state, release_reason, ended_at FROM leases WHERE task = ${t.id} ORDER BY issued_at, id`,
+  );
   const reported = (r: (typeof rows)[number]) => r.state === "released" && r.release_reason === "already-reported";
   const since = ans.merged_at;
   const after = new Set(rows.filter((r) => reported(r) && since !== null && (r.ended_at ?? "") > since).map((r) => r.holder));
@@ -1152,7 +1702,7 @@ export function settleAnswered(
   opts: { duplicateMatch?: string | null } = {},
 ): "retired" | "reopened" | null {
   const t = taskRow(ctx, taskId);
-  if (!t || !answerableKinds(ctx).includes(t.kind)) return null;
+  if (!t || !answerableKinds(ctx).includes(t.kind) || isMisalignmentTask(t)) return null;
   const ans = answerOf(ctx, t);
   if (ans) noteAnsweredDuplicate(ctx, t);
   const now = iso(ctx.now());
@@ -1163,15 +1713,27 @@ export function settleAnswered(
       // Only reopen a duplicate-answered task when the caller (import) verified no matching record/task remains.
       if (opts.duplicateMatch !== null) return null;
     }
-    run(ctx.db, "UPDATE tasks SET base_state = 'open' WHERE id = ?", t.id);
+    // Closed on what people reported, not on a linked answer: there is no answer whose absence could reopen it.
+    if (ruleUsed === ALREADY_REPORTED_UNLINKED) return null;
+    writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'open' WHERE id = ${t.id}`);
     answeredDupCaches.delete(ctx.db);
     appendAudit(ctx.db, { at: now, actor, op: "task.state", object: t.id, prior_state: "done", new_state: "open", request_id: requestId, reason: ANSWER_REVERTED });
     return "reopened";
   }
-  if (t.base_state !== "open" || !ans) return null;
+  if (t.base_state !== "open") return null;
+  if (!ans) {
+    const unlinked = unlinkedRetireRule(ctx, t);
+    if (!unlinked) return null;
+    writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'done' WHERE id = ${t.id}`);
+    appendAudit(ctx.db, {
+      at: now, actor, op: "task.state", object: t.id, prior_state: "open", new_state: "done", request_id: requestId, reason: ANSWERED_RETIRED,
+      data: { rule: unlinked.rule, already_reported_by: unlinked.already_reported_by, retire_after: alreadyReportedRetireAfter(ctx), released_leases: unlinked.leases },
+    });
+    return "retired";
+  }
   const why = retireRule(ctx, t, ans);
   if (!why) return null;
-  run(ctx.db, "UPDATE tasks SET base_state = 'done' WHERE id = ?", t.id);
+  writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'done' WHERE id = ${t.id}`);
   appendAudit(ctx.db, {
     at: now, actor, op: "task.state", object: t.id, prior_state: "open", new_state: "done", request_id: requestId, reason: ANSWERED_RETIRED,
     data: { rule: why.rule, already_reported_by: why.already_reported_by, retire_after: retireAfter(ctx), answers: ans.records, leases: ans.leases, answered_at: ans.merged_at },
@@ -1190,16 +1752,25 @@ function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
   if (ak.length === 0) return;
   const { answered, pending } = answeredOrPendingTaskIds(ctx);
   const lastOp = new Map<string, string>();
-  for (const r of all<{ object: string; op: string }>(ctx.db,
-    "SELECT object, op FROM audit WHERE op IN ('task.answered', 'task.unanswered') ORDER BY seq")) {
+  for (const r of readAll<{ object: string; op: string }>(
+    ctx.db,
+    (sql) => sql`SELECT object, op FROM audit WHERE op IN ('task.answered', 'task.unanswered') ORDER BY seq`,
+  )) {
     lastOp.set(r.object, r.op);
   }
-  const kinds = ak.map(() => "?").join(",");
-  const tasks = all<TaskRow>(ctx.db, `SELECT * FROM tasks WHERE kind IN (${kinds}) AND base_state IN ('open', 'done') ORDER BY id`, ...ak);
+  const tasks = readAll<TaskRow>(
+    ctx.db,
+    (sql) => sql`SELECT * FROM tasks WHERE kind IN ${sql.in(ak)} AND base_state IN ('open', 'done') ORDER BY id`,
+  );
   for (const t of tasks) {
     const last = lastOp.get(t.id);
     const hasAns = answered.has(t.id);
     if (!hasAns && last !== "task.answered" && t.base_state === "open") continue;
+    // Settled and unchanged: answered, recorded as answered and already retired. Nothing below would write for it,
+    // and reading its answer again costs several queries per task. With thousands of answered questions this loop
+    // was the longest part of every import, and the import holds the event loop (2026-12-14: requests waited
+    // seconds on each content sync).
+    if (hasAns && last === "task.answered" && t.base_state === "done") continue;
     const ans = hasAns ? answerOf(ctx, t) : null;
     if (ans && last !== "task.answered") {
       appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.answered", object: t.id, new_state: "answered", request_id: requestId, data: { answers: ans.records, leases: ans.leases } });
@@ -1209,6 +1780,19 @@ function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
     const moved = settleAnswered(ctx, t.id, requestId, actor);
     if (moved === "retired") t.base_state = "done";
     else if (moved === "reopened") t.base_state = "open";
+  }
+  // Questions enough people released as already-reported with no answer linked to them (issue 5301). One grouped
+  // query finds them, so the release history from before this rule counts at the first import after the release.
+  const unlinkedAfter = alreadyReportedRetireAfter(ctx);
+  if (unlinkedAfter > 0) {
+    const reported = new Set(readAll<{ task: string }>(
+      ctx.db,
+      (sql) => sql`SELECT task FROM leases WHERE state = 'released' AND release_reason = 'already-reported' GROUP BY task HAVING COUNT(DISTINCT holder) >= ${unlinkedAfter}`,
+    ).map((r) => r.task));
+    for (const t of tasks) {
+      if (t.base_state !== "open" || answered.has(t.id) || !reported.has(t.id)) continue;
+      if (settleAnswered(ctx, t.id, requestId, actor) === "retired") t.base_state = "done";
+    }
   }
   // Semantic duplicate retirement for single_answer_kinds, strictly scoped by task kind so deliverables of one kind
   // (e.g. lead-research / findings / graveyard) never retire open tasks of another kind (e.g. proof-new, explainer-module).
@@ -1239,32 +1823,39 @@ function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
     if (fndKinds.length > 0) {
       for (const b of ctx.repo.findings) {
         if (b.withdrawal) continue;
-        if (typeof b.finding.data.id === "string" && typeof b.finding.data.title === "string") {
-          for (const k of fndKinds) idxFor(k).add(b.finding.data.id, b.finding.data.title);
+        if (typeof b.finding.data.id === "string") {
+          for (const k of fndKinds) {
+            if (typeof b.finding.data.title === "string") idxFor(k).add(b.finding.data.id, b.finding.data.title);
+            if (typeof b.finding.data.claim === "string") idxFor(k).add(b.finding.data.id, b.finding.data.claim);
+          }
         }
       }
     }
   }
   for (const t of tasks) {
-    if (answered.has(t.id) && strictSet.has(t.kind) && !isSourcingTask(t)) idxFor(t.kind).add(t.id, t.title);
+    if (answered.has(t.id) && strictSet.has(t.kind) && !isSourcingTask(t)) {
+      const kIdx = idxFor(t.kind);
+      for (const text of taskDuplicateTexts(ctx, t)) kIdx.add(t.id, text);
+    }
   }
-  const held = new Set(all<{ task: string }>(ctx.db, "SELECT DISTINCT task FROM leases WHERE state = 'active'").map((r) => r.task));
+  const held = new Set(readAll<{ task: string }>(ctx.db, (sql) => sql`SELECT DISTINCT task FROM leases WHERE state = 'active'`).map((r) => r.task));
   const now = iso(ctx.now());
   for (const t of tasks) {
     if (!strictSet.has(t.kind)) continue;
     if (isSourcingTask(t)) continue;
     const kindIdx = dupByKind.get(t.kind);
+    const texts = taskDuplicateTexts(ctx, t);
     if (t.base_state === "done") {
       if (answered.has(t.id)) continue;
       if (lastAnsweredRetireRule(ctx, t.id) !== "duplicate-answered") continue;
-      const hit = kindIdx?.match(t.title, t.id) ?? null;
+      const hit = kindIdx?.matchAny(texts, t.id) ?? null;
       if (!hit) settleAnswered(ctx, t.id, requestId, actor, { duplicateMatch: null });
       continue;
     }
     if (t.base_state !== "open" || answered.has(t.id) || held.has(t.id) || pending.has(t.id)) continue;
-    const hit = kindIdx?.match(t.title, t.id) ?? null;
+    const hit = kindIdx?.matchAny(texts, t.id) ?? null;
     if (!hit) continue;
-    run(ctx.db, "UPDATE tasks SET base_state = 'done' WHERE id = ?", t.id);
+    writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'done' WHERE id = ${t.id}`);
     appendAudit(ctx.db, {
       at: now, actor, op: "task.state", object: t.id, prior_state: "open", new_state: "done", request_id: requestId,
       reason: ANSWERED_RETIRED, data: { rule: "duplicate-answered", matched_id: hit.id },
@@ -1287,28 +1878,18 @@ export function markMatched(ctx: Ctx, subject: string, side: "support" | "refute
   for (const r of reviews) {
     const v = String(r.verdict ?? "");
     const m = side === "support" ? SUPPORT_V.has(v) : side === "refute" ? REFUTE_V.has(v) : v === "duplicate-of";
-    run(ctx.db, "UPDATE review_history SET matched = ? WHERE reviewer = ? AND subject = ? AND matched IS NULL", m ? 1 : 0, r.reviewer, subject);
+    const matchedVal = m ? 1 : 0;
+    writeSql(ctx.db, (sql) => sql`UPDATE review_history SET matched = ${matchedVal} WHERE reviewer = ${r.reviewer} AND subject = ${subject} AND matched IS NULL`);
   }
 }
 
-/** Re-check every person's tier after an import (ADR 0032): outcomes count as soon as they are derived. */
-export function refreshAllTiers(ctx: Ctx, requestId: string): number {
-  let changed = 0;
-  for (const r of all<{ id: number }>(ctx.db, "SELECT id FROM people")) {
-    const t = refreshTier(ctx, r.id, undefined, requestId);
-    if (t.prior !== t.tier) {
-      changed++;
-      appendAudit(ctx.db, { at: iso(ctx.now()), actor: "system:tier", op: "person.tier", object: `u${r.id}`, prior_state: t.prior, new_state: t.tier, reason: "import", request_id: requestId, data: { inputs: t.inputs } });
-    }
-  }
-  return changed;
-}
+export { refreshAllTiers } from "./people.ts";
 
 export function recordReviewHistory(ctx: Ctx, reviewer: number | undefined, authors: number[], subject: string, at: string, source: string, matched: number | null = null): void {
   if (typeof reviewer !== "number") return;
   for (const a of authors) {
     if (a === reviewer) continue;
-    run(ctx.db, "INSERT OR IGNORE INTO review_history (reviewer, author, subject, at, matched, source) VALUES (?,?,?,?,?,?)", reviewer, a, subject, at, matched, source);
+    writeSql(ctx.db, (sql) => sql`INSERT OR IGNORE INTO review_history (reviewer, author, subject, at, matched, source) VALUES (${reviewer}, ${a}, ${subject}, ${at}, ${matched}, ${source})`);
   }
 }
 
@@ -1349,9 +1930,19 @@ interface Occupancy {
 }
 
 function taskOccupancy(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typeof TaskSummary.fields>, pre?: Occupancy) {
-  const counts = pre?.counts ?? slotCounts(ctx, t.id);
-  const holders = pre?.holders ?? all<{ holder: number; id: string; login: string | null }>(ctx.db,
-    "SELECT l.holder, l.id, p.login FROM leases l LEFT JOIN people p ON p.id = l.holder WHERE l.task = ? AND l.state = 'active' ORDER BY l.slot", t.id);
+  // Without a preloaded read, apply the same deadline rule as `readOccupancy` and the board (issue 13279).
+  const now = pre ? "" : iso(ctx.now());
+  const live = pre ? undefined : readOne<{ a: number | null; f: number | null }>(
+    ctx.db,
+    (sql) => sql`SELECT SUM(CASE WHEN ${sql.literal(LIVE_LEASE_SQL)} THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN l.state = 'fulfilled' THEN 1 ELSE 0 END) AS f
+     FROM leases l, (SELECT ${now} AS now) clock WHERE l.task = ${t.id}`,
+  );
+  const counts = pre?.counts ?? { active: live?.a ?? 0, fulfilled: live?.f ?? 0 };
+  const holders = pre?.holders ?? readAll<{ holder: number; id: string; login: string | null }>(
+    ctx.db,
+    (sql) => sql`SELECT l.holder, l.id, p.login FROM leases l JOIN (SELECT ${now} AS now) clock LEFT JOIN people p ON p.id = l.holder
+     WHERE l.task = ${t.id} AND ${sql.literal(LIVE_LEASE_SQL)} ORDER BY l.slot`,
+  );
   // Active task window (ADR 0041): an open task waiting in the backlog is shown as `backlog`, not `open`: it cannot be
   // claimed yet. Never while the window is off.
   const waiting = isBacklogged(ctx, t);
@@ -1365,14 +1956,42 @@ function taskOccupancy(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typ
   };
 }
 
-export function taskPublic(ctx: Ctx, t: typeof PublicCatalogRow.Type, pre?: Occupancy) {
+export type PublicWithheld = Withheld | "guardrail-held";
+
+export function taskPublic(
+  ctx: Ctx,
+  t: typeof PublicCatalogRow.Type,
+  pre?: Occupancy,
+  strict?: { strictSet: ReadonlySet<string>; sets: { answered: Set<string>; inReview: Set<string>; held: Set<string> } } | null,
+  guardrailHeld?: ReadonlySet<string>,
+) {
   const { state, ...occupancy } = taskOccupancy(ctx, t, pre);
+  let withheldReason: PublicWithheld | null = null;
+  if (state === "open" && !isMisalignmentTask(t)) {
+    if (strict) {
+      if (strict.strictSet.has(t.kind)) {
+        withheldReason = strict.sets.answered.has(t.id)
+          ? "answered"
+          : strict.sets.inReview.has(t.id)
+            ? "answer-in-review"
+            : strict.sets.held.has(t.id)
+              ? "in-progress"
+              : null;
+      }
+    } else {
+      withheldReason = withheld(ctx, t);
+    }
+  }
+  if (state === "open" && !withheldReason && (guardrailHeld ? guardrailHeld.has(t.id) : isGuardrailHeld(ctx, t.id))) {
+    withheldReason = "guardrail-held";
+  }
   return {
     id: t.id,
     kind: t.kind,
     title: taskDisplayTitle(t),
     state,
     ...(state === "backlog" ? { backlog: true as const } : {}),
+    ...(withheldReason ? { withheld: withheldReason } : {}),
     ...occupancy,
     skill_track: t.skill_track,
     min_tier: t.min_tier,
@@ -1410,13 +2029,26 @@ export function allMergedSlots(ctx: Ctx): Map<string, number> {
   return runSqlRead(ctx.db, readMergedSlots());
 }
 
-const readOccupancy = Effect.fn("Tasks.occupancy")(function* (id?: string) {
+const OccupancyCountRow = Schema.Struct({ task: Schema.String, a: Schema.Int, f: Schema.Int, m: Schema.Int });
+const decodeOccupancyCounts = decodeSqlRows(OccupancyCountRow);
+const WithheldQueryRow = Schema.Struct({ tag: Schema.String, task: Schema.String, extra: Schema.String });
+const decodeWithheldRows = decodeSqlRows(WithheldQueryRow);
+
+const readOccupancy = Effect.fn("Tasks.occupancy")(function* (now: string, id?: string) {
   const sql = yield* SqlClient.SqlClient;
-  const countsMap = yield* readSlotCounts(id);
-  const mergedMap = yield* readMergedSlots(id);
+  // One timestamp for counts and holders, and the board's deadline rule for both (issue 13279).
   const taskFilter = id === undefined ? sql.literal("") : sql`AND l.task = ${id}`;
+  const countRows = yield* decodeOccupancyCounts(yield* sql`SELECT l.task AS task,
+    SUM(CASE WHEN ${sql.literal(LIVE_LEASE_SQL)} THEN 1 ELSE 0 END) AS a,
+    SUM(CASE WHEN l.state = 'fulfilled' THEN 1 ELSE 0 END) AS f,
+    SUM(CASE WHEN ${sql.literal(MERGED_LEASE_SQL)} THEN 1 ELSE 0 END) AS m
+    FROM leases l, (SELECT ${now} AS now) clock
+    WHERE l.state IN ('active', 'fulfilled') ${taskFilter} GROUP BY l.task`);
+  const countsByTask = new Map<string, SlotCounts>();
+  for (const r of countRows) countsByTask.set(r.task, { active: r.a, fulfilled: r.f, merged: r.m });
   const holders = yield* decodeHolders(yield* sql`SELECT l.task, l.holder, l.id, p.login FROM leases l
-    LEFT JOIN people p ON p.id = l.holder WHERE l.state = 'active' ${taskFilter} ORDER BY l.task, l.slot`);
+    JOIN (SELECT ${now} AS now) clock LEFT JOIN people p ON p.id = l.holder
+    WHERE ${sql.literal(LIVE_LEASE_SQL)} ${taskFilter} ORDER BY l.task, l.slot`);
   const holdersMap = new Map<string, (typeof Holder.Type)[]>();
   for (const h of holders) {
     let arr = holdersMap.get(h.task);
@@ -1424,11 +2056,53 @@ const readOccupancy = Effect.fn("Tasks.occupancy")(function* (id?: string) {
     arr.push(h);
   }
   const zero: SlotCounts = { active: 0, fulfilled: 0, merged: 0 };
-  return (task: string): Occupancy => {
-    const base = countsMap.get(task);
-    const counts = base ? { ...base, merged: mergedMap.get(task) ?? 0 } : zero;
-    return { counts, holders: holdersMap.get(task) ?? [] };
-  };
+  return (task: string): Occupancy => ({
+    counts: countsByTask.get(task) ?? zero,
+    holders: holdersMap.get(task) ?? [],
+  });
+});
+
+const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ctx: Ctx) {
+  const sql = yield* SqlClient.SqlClient;
+  const answered = new Set<string>();
+  const inReview = new Set<string>();
+  const held = new Set<string>();
+  const idx = ctx.repo ? answerIndex(ctx.repo) : null;
+  if (idx) {
+    for (const tid of idx.byTask.keys()) answered.add(tid);
+  }
+  const nowIso = iso(ctx.now());
+  const needLeases = Boolean(idx && idx.byLease.size > 0);
+  const leaseIdsJson = needLeases && idx ? JSON.stringify([...idx.byLease.keys()]) : "[]";
+  const leaseUnion = needLeases
+    ? sql`UNION ALL SELECT 'lease' AS tag, task, id AS extra FROM leases WHERE id IN (SELECT value FROM json_each(${leaseIdsJson}))`
+    : sql.literal("");
+  const rows = yield* decodeWithheldRows(yield* sql`
+    SELECT 'held' AS tag, task, '' AS extra FROM leases WHERE state = 'active'
+    UNION ALL
+    SELECT 'held' AS tag, task, '' AS extra FROM lease_reservations WHERE state = 'pending' AND expires_at > ${nowIso}
+    UNION ALL
+    SELECT CASE WHEN COALESCE(p.state, 'open') = 'merged' THEN 'answered' ELSE 'pending' END AS tag, l.task AS task, '' AS extra
+      FROM submissions s JOIN leases l ON l.id = s.lease LEFT JOIN prs p ON p.pr = s.pr
+      WHERE (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') IN ('open', 'merged')
+    UNION ALL
+    SELECT CASE WHEN p.state = 'merged' THEN 'answered' ELSE 'pending' END AS tag, l.task AS task, '' AS extra
+      FROM prs p JOIN leases l ON l.id = p.lease WHERE p.state IN ('open', 'merged')
+    ${leaseUnion}`);
+  for (const r of rows) {
+    if (r.tag === "held") held.add(r.task);
+    else if (r.tag === "answered") answered.add(r.task);
+    else if (r.tag === "pending") inReview.add(r.task);
+    else if (r.tag === "lease" && idx) {
+      const recs = idx.byLease.get(r.extra);
+      if (!recs) continue;
+      for (const rec of recs) {
+        const explicit = idx.taskOf.get(rec);
+        if (!explicit || explicit === r.task) { answered.add(r.task); break; }
+      }
+    }
+  }
+  return { answered, inReview, held };
 });
 
 /** Bound the public snapshot at the SQL query; exports include the whole backlog. */
@@ -1443,8 +2117,13 @@ export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, i
     ${id === undefined ? sql.literal(backlogFilter(ctx, includeBacklog)) : sql`WHERE id = ${id}`} ORDER BY id`;
   const tasks = yield* (mode === "public" ? decodePublicCatalog : decodeCatalog)(rows);
   if (!tasks.length) return [];
-  const occupancy = yield* readOccupancy(id);
-  return tasks.map((t) => taskPublic(ctx, t, occupancy(t.id)));
+  const occupancy = yield* readOccupancy(iso(ctx.now()), id);
+  const strictList = id === undefined ? singleAnswerKinds(ctx) : [];
+  const strict = id === undefined && strictList.length > 0
+    ? { strictSet: new Set(strictList), sets: yield* readCatalogWithheldSets(ctx) }
+    : null;
+  const guardrailHeld = id === undefined ? guardrailHeldTaskIds(ctx) : undefined;
+  return tasks.map((t) => taskPublic(ctx, t, occupancy(t.id), strict, guardrailHeld));
 });
 
 /** Only generated tasks need board labels in the snapshot; the site reads other labels from task files. */
@@ -1452,7 +2131,7 @@ export const readTaskSummaries = Effect.fn("Tasks.summaries")(function* (ctx: Ct
   const sql = yield* SqlClient.SqlClient;
   const tasks = yield* decodeSummaries(yield* sql`SELECT ${sql.literal(summaryColumns)} FROM tasks
     ${sql.literal(backlogFilter(ctx, includeBacklog))} ORDER BY id`);
-  const occupancy = yield* readOccupancy();
+  const occupancy = yield* readOccupancy(iso(ctx.now()));
   return tasks.map((t) => {
     const summary = { id: t.id, ...taskOccupancy(ctx, t, occupancy(t.id)) };
     if (t.synthetic !== 1) return summary;

@@ -15,12 +15,12 @@
 // SHRINCS_VALIDATE_CACHE_DIR  override directory for cache.sqlite (default: <git-common-dir>/shrincs-validate)
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseFrontMatter } from "./frontmatter.ts";
 import { err, type Issue } from "./issues.ts";
-import { isAdapterRecord, loadGovernance } from "./loader.ts";
+import { isAdapterRecord, isContainedPath, loadGovernance, resolveContainedSymlink } from "./loader.ts";
 import type {
   CommonFrontMatter,
   DecisionFrontMatter,
@@ -41,7 +41,7 @@ import { nodeKindOf, type RecordKind } from "./schema.ts";
 import { type PrecheckedRecord, streamChecksWhileLoading } from "./validate.ts";
 import { gitCommonDir } from "./validation-slot.ts";
 
-const CACHE_SCHEMA_VERSION = "v1";
+const CACHE_SCHEMA_VERSION = "v2";
 const PIN_FILE = /^PIN-R\d+-.+\.md$/;
 const IO_CONCURRENCY = 64;
 const UNCACHED_CHUNK = 128;
@@ -79,18 +79,78 @@ function walkItems(
   kindOf: RecordKind | ((rel: string) => RecordKind | undefined),
   strict = false,
   out: WalkItem[] = [],
+  root = dir,
   parentSymlink = false,
+  rootRealRef: { value?: string } = {},
+  visitedDirs?: Set<string>,
 ): WalkItem[] {
   if (!existsSync(dir)) return out;
+  const getRootReal = () => {
+    if (rootRealRef.value === undefined) {
+      try {
+        rootRealRef.value = realpathSync(root);
+      } catch {
+        rootRealRef.value = "";
+      }
+    }
+    return rootRealRef.value;
+  };
+  let effectiveParentSym = parentSymlink;
+  if (!parentSymlink) {
+    const rr = getRootReal();
+    const resolvedDir = resolveContainedSymlink(dir, rr);
+    if (!resolvedDir || !resolvedDir.isDir) return out;
+    try {
+      if (lstatSync(dir).isSymbolicLink() || resolvedDir.real !== resolve(dir)) effectiveParentSym = true;
+    } catch {
+      return out;
+    }
+  }
   const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const ent of entries) {
     const abs = join(dir, ent.name);
     const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
-    const sym = parentSymlink || ent.isSymbolicLink();
-    const isDir = ent.isSymbolicLink() ? statSync(abs).isDirectory() : ent.isDirectory();
-    if (isDir) walkItems(rel, abs, pred, kindOf, strict, out, sym);
-    else if (pred(ent.name, rel)) {
-      out.push({ abs, rel, kind: typeof kindOf === "function" ? kindOf(rel) : kindOf, strict, isSymlink: sym });
+    const sym = effectiveParentSym || ent.isSymbolicLink();
+    if (ent.isDirectory()) {
+      if (visitedDirs) {
+        try {
+          const st = statSync(abs);
+          const key = `${st.dev}:${st.ino}`;
+          if (visitedDirs.has(key)) continue;
+          visitedDirs.add(key);
+        } catch {
+          continue;
+        }
+      }
+      walkItems(rel, abs, pred, kindOf, strict, out, root, sym, rootRealRef, visitedDirs);
+    } else if (ent.isFile()) {
+      if (pred(ent.name, rel)) {
+        out.push({ abs, rel, kind: typeof kindOf === "function" ? kindOf(rel) : kindOf, strict, isSymlink: sym });
+      }
+    } else if (ent.isSymbolicLink()) {
+      const rr = getRootReal();
+      if (!rr) continue;
+      const resolved = resolveContainedSymlink(abs, rr);
+      if (!resolved) continue;
+      if (resolved.isDir) {
+        let nextVisited = visitedDirs;
+        if (!nextVisited) {
+          nextVisited = new Set();
+          try {
+            const stRoot = statSync(rr);
+            nextVisited.add(`${stRoot.dev}:${stRoot.ino}`);
+            const stCur = statSync(dir);
+            nextVisited.add(`${stCur.dev}:${stCur.ino}`);
+          } catch {
+            // ignore
+          }
+        }
+        if (resolved.dirKey && nextVisited.has(resolved.dirKey)) continue;
+        if (resolved.dirKey) nextVisited.add(resolved.dirKey);
+        walkItems(rel, abs, pred, kindOf, strict, out, root, true, rootRealRef, nextVisited);
+      } else if (pred(ent.name, rel)) {
+        out.push({ abs, rel, kind: typeof kindOf === "function" ? kindOf(rel) : kindOf, strict, isSymlink: true });
+      }
     }
   }
   return out;
@@ -140,6 +200,9 @@ interface SerializedIssues {
   u?: Issue[];
   w?: Issue[];
   p?: Issue[];
+  h?: string;
+  b?: string;
+  m?: string[];
 }
 
 function serializePrechecked(pre: PrecheckedRecord | undefined): string | null {
@@ -152,6 +215,9 @@ function serializePrechecked(pre: PrecheckedRecord | undefined): string | null {
   if (pre.subagents.length) { obj.u = pre.subagents; any = true; }
   if (pre.plainWriting && pre.plainWriting.length) { obj.w = pre.plainWriting; any = true; }
   if (pre.pinCitations && pre.pinCitations.length) { obj.p = pre.pinCitations; any = true; }
+  if (pre.sha256 !== undefined) { obj.h = pre.sha256; any = true; }
+  if (pre.webBody !== undefined) { obj.b = pre.webBody; any = true; }
+  if (pre.mentionedPriorIds !== undefined) { obj.m = pre.mentionedPriorIds; any = true; }
   return any ? JSON.stringify(obj) : null;
 }
 
@@ -165,6 +231,9 @@ function deserializePrechecked(json: string | null): PrecheckedRecord {
     subagents: obj.u ?? EMPTY_ISSUES,
     plainWriting: obj.w ?? EMPTY_ISSUES,
     pinCitations: obj.p ?? EMPTY_ISSUES,
+    sha256: obj.h,
+    webBody: obj.b,
+    mentionedPriorIds: obj.m,
   };
 }
 
@@ -309,18 +378,20 @@ export async function loadValidatedRepoAsync(
   const items: WalkItem[] = [];
   const addWalk = (dir: string, re: RegExp, kindOf: RecordKind | ((rel: string) => RecordKind | undefined), strict = false) => {
     const start = items.length;
-    walkItems(dir, join(root, dir), (name) => re.test(name), kindOf, strict, items);
+    walkItems(dir, join(root, dir), (name) => re.test(name), kindOf, strict, items, root);
     return [start, items.length] as const;
   };
   const addAdapters = () => {
     const start = items.length;
-    walkItems("crosstest/adapters", join(root, "crosstest/adapters"), (_name, rel) => isAdapterRecord(`/${rel}`), nodeKindOf, true, items);
+    walkItems("crosstest/adapters", join(root, "crosstest/adapters"), (_name, rel) => isAdapterRecord(`/${rel}`), nodeKindOf, true, items, root);
     return [start, items.length] as const;
   };
 
-  // Same order as `loadRepoWith`: nodes (graph, explainer, proofs, vectors, adapters), pins, tasks, findings, reviews, decisions, leads, graveyard, coverage, people.
+  // Same order as `loadRepoWith`: nodes (graph, web/digests, web/topics, explainer, proofs, vectors, adapters), pins, tasks, findings, reviews, decisions, leads, graveyard, coverage, people.
   const nodesStart = items.length;
   addWalk("graph", /^(CON|SPC|COD|IMP|QST)-.+\.md$/, nodeKindOf);
+  addWalk("web/digests", /^DIG-.+\.md$/, nodeKindOf);
+  addWalk("web/topics", /^TOP-.+\.md$/, nodeKindOf);
   addWalk("explainer/modules", /^EXP-.+\.md$/, nodeKindOf);
   addWalk("proofs/registry", /^PRF-.+\.md$/, nodeKindOf);
   addWalk("crosstest/vectors", /^TVS-.+\.md$/, nodeKindOf);
@@ -337,17 +408,25 @@ export async function loadValidatedRepoAsync(
     decisionsRange: readonly [number, number];
     withdrawalIdx: number;
   }
+  let rootReal = "";
+  try {
+    rootReal = realpathSync(root);
+  } catch {
+    rootReal = "";
+  }
   const findingSpecs: FindingSpec[] = [];
   const fbase = join(root, "findings");
-  if (existsSync(fbase)) {
+  if (existsSync(fbase) && isContainedPath(fbase, rootReal)) {
+    const fbaseSym = lstatSync(fbase).isSymbolicLink();
     for (const name of readdirSync(fbase).sort()) {
       if (!/^FND-\d{6,}$/.test(name)) continue;
       const dir = join(fbase, name);
+      if (!isContainedPath(dir, rootReal)) continue;
       const fp = join(dir, "finding.md");
-      if (!existsSync(fp)) continue;
+      if (!existsSync(fp) || !isContainedPath(fp, rootReal)) continue;
       const dirRel = `findings/${name}`;
       const findingIdx = items.length;
-      const dirSym = lstatSync(dir).isSymbolicLink();
+      const dirSym = fbaseSym || lstatSync(dir).isSymbolicLink();
       items.push({ abs: fp, rel: `${dirRel}/finding.md`, kind: "finding", strict: false, isSymlink: dirSym || lstatSync(fp).isSymbolicLink() });
       const reviewsRange = addWalk(`${dirRel}/reviews`, /^REV-\d+\.md$/, "review");
       const decisionsRange = addWalk(`${dirRel}/decisions`, /^DEC-\d+\.md$/, "decision");
@@ -355,7 +434,7 @@ export async function loadValidatedRepoAsync(
       for (let i = decisionsRange[0]; i < decisionsRange[1]; i++) items[i]!.parentFindingIdx = findingIdx;
       const wp = join(dir, "withdrawal.md");
       let withdrawalIdx = -1;
-      if (existsSync(wp)) {
+      if (existsSync(wp) && isContainedPath(wp, rootReal)) {
         withdrawalIdx = items.length;
         items.push({ abs: wp, rel: `${dirRel}/withdrawal.md`, kind: "withdrawal", strict: false, isSymlink: dirSym || lstatSync(wp).isSymbolicLink(), parentFindingIdx: findingIdx });
       }
@@ -401,11 +480,13 @@ export async function loadValidatedRepoAsync(
     try {
       const worktreeId = realpathSync(root);
       const contextSha = computeContextSha(root, pinItems, pinBuffers);
-      const nowNs = BigInt(Date.now()) * 1_000_000n;
-      const nowS = Math.floor(Date.now() / 1000);
+      // One clock read for the whole run: L1 `written_ns` and L2 `last_used_s` describe the same instant.
+      const nowMs = Date.now();
+      const nowNs = BigInt(nowMs) * 1_000_000n;
+      const nowS = Math.floor(nowMs / 1000);
 
-      // Stat all non-symlink files concurrently first, then stream the SQLite JOIN cursor directly into `loaded[]`
-      // without materializing a 25k-entry `warmMap` of `compact_json` strings.
+      // Stream the SQLite JOIN cursor directly into `loaded[]`, statting each candidate synchronously on the fly
+      // (avoids 35k async stat Promises, a 35k StatInfo array, and 70k BigInt fields on warm runs).
       const idxByRel = new Map<string, number>();
       for (let i = 0; i < items.length; i++) idxByRel.set(items[i]!.rel, i);
 
@@ -416,19 +497,6 @@ export async function loadValidatedRepoAsync(
         mtimeNs: bigint;
         ctimeNs: bigint;
       }
-      const stats: (StatInfo | undefined)[] = Array.from({ length: items.length });
-      await runPool(items.length, IO_CONCURRENCY, async (i) => {
-        const it = items[i]!;
-        if (it.isSymlink) return;
-        try {
-          const st = await stat(it.abs, { bigint: true });
-          if (st.isFile()) {
-            stats[i] = { dev: Number(st.dev), ino: Number(st.ino), size: Number(st.size), mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
-          }
-        } catch {
-          // will be handled on read
-        }
-      });
 
       const getL2 = db.query("SELECT parse_error, issues_json, compact_json FROM l2_record WHERE content_sha = ? AND rel_path = ? AND kind = ? AND context_sha = ?");
 
@@ -469,20 +537,23 @@ export async function loadValidatedRepoAsync(
         const i = idxByRel.get(w.rel_path);
         if (i === undefined || hitMask[i]) continue;
         const it = items[i]!;
-        const st = stats[i];
+        if (it.isSymlink || w.kind !== (it.kind ?? "")) continue;
+        let st;
+        try {
+          st = statSync(it.abs, { bigint: true });
+        } catch {
+          continue;
+        }
         if (
-          !it.isSymlink &&
-          st &&
-          w.kind === (it.kind ?? "") &&
-          w.dev === st.dev &&
-          w.ino === st.ino &&
-          w.size === st.size &&
+          st.isFile() &&
+          w.dev === Number(st.dev) &&
+          w.ino === Number(st.ino) &&
+          w.size === Number(st.size) &&
           BigInt(w.mtime_ns) === st.mtimeNs &&
           BigInt(w.ctime_ns) === st.ctimeNs &&
           st.mtimeNs < BigInt(w.written_ns) - RACY_NS
         ) {
           hitMask[i] = 1;
-          stats[i] = undefined;
           if (it.parentFindingIdx !== undefined || w.parse_error !== null) pendingRows.set(i, w);
           else applyRow(i, it, w);
           l1Hits++;
@@ -500,6 +571,19 @@ export async function loadValidatedRepoAsync(
       // Process misses in bounded chunks so we never hold all raw file buffers in RAM at once.
       for (let offset = 0; offset < toRead.length; offset += UNCACHED_CHUNK) {
         const chunkIndices = toRead.slice(offset, offset + UNCACHED_CHUNK);
+        const chunkStats: (StatInfo | undefined)[] = Array.from({ length: chunkIndices.length });
+        for (let k = 0; k < chunkIndices.length; k++) {
+          const it = items[chunkIndices[k]!]!;
+          if (it.isSymlink) continue;
+          try {
+            const st = statSync(it.abs, { bigint: true });
+            if (st.isFile()) {
+              chunkStats[k] = { dev: Number(st.dev), ino: Number(st.ino), size: Number(st.size), mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
+            }
+          } catch {
+            // will be handled on read
+          }
+        }
         const bufs: (Buffer | Error)[] = Array.from({ length: chunkIndices.length });
         await runPool(chunkIndices.length, IO_CONCURRENCY, async (k) => {
           const idx = chunkIndices[k]!;
@@ -545,11 +629,10 @@ export async function loadValidatedRepoAsync(
               l2Writes.push([contentSha, it.rel, kindStr, contextSha, stripped, null, null, nowS]);
             }
           }
-          const st = stats[idx];
+          const st = chunkStats[k];
           if (!it.isSymlink && st) {
             l1Writes.push([worktreeId, it.rel, st.dev, st.ino, st.size, st.mtimeNs.toString(), st.ctimeNs.toString(), nowNs.toString(), contentSha]);
           }
-          stats[idx] = undefined;
         }
       }
 
@@ -625,7 +708,7 @@ export async function loadValidatedRepoAsync(
   }
 
   const currentPath = join(root, "baseline", "CURRENT");
-  const baselineCurrent = existsSync(currentPath) ? readFileSync(currentPath, "utf8").trim() : "R0";
+  const baselineCurrent = existsSync(currentPath) && isContainedPath(currentPath, rootReal) ? readFileSync(currentPath, "utf8").trim() : "R0";
   const repo: RepoContent = {
     root,
     baselineCurrent,

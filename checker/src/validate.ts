@@ -1,5 +1,6 @@
 // Repo-wide validation: schemas, IDs, pins, typed links, cycles, required links, content and quote lints.
 // Used by the CLI (REQ-565) and by the hygiene gate on a PR's merged tree.
+import { recordContentSha256, validateKnowledgeWeb } from "./knowledge-web.ts";
 import { checkPlainWriting, checkPlainWritingAll } from "./plain-writing.ts";
 import { checkImplementerContext, type ImplementerContextIndex } from "./implementer-context.ts";
 import { validateFollowUps } from "./follow-ups.ts";
@@ -15,8 +16,111 @@ import type { RecordCache } from "./record-cache.ts";
 import type { PinFrontMatter, PinRef, RecordFile, RepoContent, Tier } from "./model.ts";
 import { buildPinMap, checkBaselineCurrent, checkNodePinCitations, checkPinCitations } from "./pins.ts";
 import { GENERATED_TASK_ID_FLOOR } from "./ids.ts";
-import { loadPolicy, type Policy } from "./policy.ts";
+import { loadPolicy, validatePointsPolicy, type Policy } from "./policy.ts";
 import { nodeKindOf, validateRecord, type RecordKind } from "./schema.ts";
+
+/**
+ * Records created on or after this date (or declaring protocol_version >= 0.3.5) must carry `agent.guardrail_encountered`.
+ * Uses 2026-12-16 for tree-wide date fallback so UTC+8..+14 contributors' already-queued 0.3.4 PRs submitted on 2026-12-14 UTC
+ * with local `created: "2026-12-15"` do not fail merge groups, while `protocol_version >= 0.3.5` and `shrincs-gate` (`pr >= 24600`)
+ * enforce disclosure immediately on all new PRs.
+ */
+export const GUARDRAIL_DISCLOSURE_FROM = "2026-12-16";
+
+/**
+ * Records created on or after this date (or declaring protocol_version >= 0.3.7) on a target that already has
+ * earlier non-withdrawn findings or graveyard null-results must cite at least one prior record (`FND-*`, `GRV-*`, or
+ * `COV-*`) on that target so new swarm work explicitly builds upon existing swarm knowledge.
+ */
+export const PRIOR_WORK_CITATION_FROM = "2026-12-17";
+
+/** Parse MAJOR.MINOR.PATCH numerically and test whether `version >= min`. */
+export function isProtocolAtLeast(version: unknown, min: string): boolean {
+  if (typeof version !== "string") return false;
+  const parse = (s: string): [number, number, number] | null => {
+    const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(s.trim());
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  };
+  const a = parse(version);
+  const b = parse(min);
+  if (!a || !b) return false;
+  if (a[0] !== b[0]) return a[0] > b[0];
+  if (a[1] !== b[1]) return a[1] > b[1];
+  return a[2] >= b[2];
+}
+
+/**
+ * Whether a record's agent declaration must carry `guardrail_encountered` (true | false): required on every record
+ * created on or after `GUARDRAIL_DISCLOSURE_FROM` (`2026-12-15`) or declaring `protocol_version >= 0.3.5`.
+ */
+export function requiresGuardrailDisclosure(
+  agent: { protocol_version?: unknown } | null | undefined,
+  created: unknown,
+): boolean {
+  const futureDate = typeof created === "string" && /^\d{4}-\d{2}-\d{2}/.test(created) && created.slice(0, 10) >= GUARDRAIL_DISCLOSURE_FROM;
+  return futureDate || isProtocolAtLeast(agent?.protocol_version, "0.3.5");
+}
+
+export function requiresPriorWorkCitation(
+  agent: { protocol_version?: unknown } | null | undefined,
+  created: unknown,
+): boolean {
+  const futureDate = typeof created === "string" && /^\d{4}-\d{2}-\d{2}/.test(created) && created.slice(0, 10) >= PRIOR_WORK_CITATION_FROM;
+  return futureDate || isProtocolAtLeast(agent?.protocol_version, "0.3.7");
+}
+
+const PRIOR_RECORD_ID_RE = /\b(?:FND-\d{4,}|GRV-\d{4,}|COV-[A-Za-z0-9-]+)\b/g;
+const SPECIFIC_ANCHOR_RE = /^(?:SPC|COD|CON|PRF)-/;
+const FALLBACK_ANCHOR_RE = /^(?:IMP|PIN)-/;
+
+export function extractMentionedPriorIds(data: Record<string, unknown> | null | undefined, body: string): string[] {
+  const found = new Set<string>();
+  const scan = (s: unknown) => {
+    if (typeof s !== "string" || !s) return;
+    for (const m of s.matchAll(PRIOR_RECORD_ID_RE)) found.add(m[0]);
+  };
+  if (data) {
+    if (Array.isArray(data.links)) {
+      for (const l of data.links) {
+        if (l && typeof l === "object") {
+          scan((l as { target?: unknown }).target);
+          scan((l as { note?: unknown }).note);
+        }
+      }
+    }
+    for (const k of ["prior_art", "summary", "claim", "what_was_tried", "where_it_broke", "reusable_parts", "subject"]) {
+      scan(data[k]);
+    }
+  }
+  scan(body);
+  return [...found];
+}
+
+export function recordTargetAnchors(data: Record<string, unknown> | null | undefined): string[] {
+  if (!data) return [];
+  const raw: string[] = [];
+  if (Array.isArray(data.targets)) {
+    for (const t of data.targets) if (typeof t === "string") raw.push(t);
+  }
+  if (typeof data.subject === "string") raw.push(data.subject);
+  if (Array.isArray(data.links)) {
+    for (const l of data.links) {
+      if (!l || typeof l !== "object") continue;
+      const lt = (l as { type?: unknown; target?: unknown }).type;
+      const tgt = (l as { target?: unknown }).target;
+      if (typeof tgt === "string" && (lt === "about" || lt === "refutes")) raw.push(tgt);
+    }
+  }
+  const specific = [...new Set(raw.filter((t) => SPECIFIC_ANCHOR_RE.test(t)))];
+  if (specific.length > 0) return specific;
+  return [...new Set(raw.filter((t) => FALLBACK_ANCHOR_RE.test(t)))];
+}
+
+/**
+ * Pre-cutoff 0.3.4 records already merged on `main` on 2026-12-14 UTC whose author's local-timezone clock wrote
+ * `created: "2026-12-15"` (7ebc5ea1 PR #22705 at 2026-12-14T13:14:13Z; 01a679e3 PR #22938 at 2026-12-14T14:02:34Z).
+ */
+const GUARDRAIL_DISCLOSURE_PRE_CUTOFF_MERGED: ReadonlySet<string> = new Set(["GRV-017986", "GRV-018238"]);
 
 /** Each loaded record with the schema kind it is validated against. */
 export function recordsWithKinds(repo: RepoContent): [RecordKind, RecordFile<unknown>][] {
@@ -50,6 +154,9 @@ export interface PrecheckedRecord {
   subagents: Issue[];
   plainWriting?: Issue[];
   pinCitations?: Issue[];
+  sha256?: string;
+  webBody?: string;
+  mentionedPriorIds?: string[];
 }
 
 const EMPTY_ISSUES: Issue[] = [];
@@ -67,7 +174,7 @@ const EMPTY_PRECHECKED: PrecheckedRecord = {
  * checkNodePinCitations) so cross-record checks keep only what they actually inspect. Must only be called after
  * per-record checks finish.
  */
-function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unknown> {
+export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unknown> {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw as Record<string, unknown>;
   if (kind === "person" || kind === "withdrawal") return {};
   if (kind === "baseline-pin") return raw as Record<string, unknown>;
@@ -92,30 +199,53 @@ function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unkn
   if (kind === "implementation" && Array.isArray(d.pins) && d.pins.some((p) => p && typeof p === "object")) {
     out.pins = [{}];
   }
+  // Guardrail disclosure check in validateContent inspects created and agent.{protocol_version,guardrail_encountered}.
+  copy("created");
+  if (d.agent && typeof d.agent === "object" && !Array.isArray(d.agent)) {
+    const ag = d.agent as Record<string, unknown>;
+    const ca: Record<string, unknown> = {};
+    if (ag.operator_reviewed !== undefined) ca.operator_reviewed = ag.operator_reviewed;
+    if (ag.protocol_version !== undefined) ca.protocol_version = ag.protocol_version;
+    if (ag.guardrail_encountered !== undefined) ca.guardrail_encountered = ag.guardrail_encountered;
+    out.agent = ca;
+  }
   // follow-ups.ts inspects follow_ups on every non-withdrawal/non-person record (including disallowed kinds).
   if (d.follow_ups !== undefined) {
     out.follow_ups = d.follow_ups;
     copy("authors");
-    copy("created");
   }
   switch (kind) {
     case "task":
       copy("retired");
+      copy("paused");
       copy("created");
       copy("title");
+      copy("targets");
+      copy("pins");
+      copy("parent");
       break;
     case "finding":
       copy("authors");
       copy("claimed_severity");
+      copy("finding_type");
+      copy("targets");
+      copy("pins");
+      copy("task");
+      copy("lease");
       copy("created");
       copy("title");
       copy("claim");
-      if (d.agent && typeof d.agent === "object" && !Array.isArray(d.agent)) {
-        out.agent = { operator_reviewed: (d.agent as Record<string, unknown>).operator_reviewed };
-      }
       break;
     case "review":
       copy("subject");
+      copy("review_round");
+      copy("verdict");
+      copy("duplicate_of");
+      copy("severity_assessment");
+      copy("reproduction");
+      copy("authors");
+      copy("agent");
+      copy("human_confirmed");
       copy("created");
       copy("implementer_context");
       break;
@@ -124,20 +254,47 @@ function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unkn
       copy("authors");
       copy("kind");
       copy("outcome");
+      copy("verified_severity");
+      copy("duplicate_of");
+      copy("review_round_new");
+      copy("created");
       break;
     case "lead":
       copy("state");
-      copy("created");
       copy("title");
       copy("hypothesis");
+      copy("targets");
+      copy("pins");
       copy("from_follow_ups");
       copy("resulting_tasks");
       copy("asker_credit");
       break;
     case "graveyard":
       copy("subject");
+      copy("kind");
+      copy("reason_code");
+      copy("targets");
+      copy("pins");
+      copy("lease");
+      copy("task");
+      copy("promoted_to_finding");
+      copy("created");
+      break;
+    case "web-digest":
+    case "web-topic":
+      copy("stratum");
+      copy("targets");
+      copy("themes");
+      copy("inputs_merkle_root");
+      copy("records");
+      copy("digests");
+      copy("cross_stratum_refs");
+      copy("authors");
+      copy("created");
       break;
     default:
+      copy("pins");
+      copy("targets");
       break;
   }
   return out;
@@ -171,7 +328,15 @@ export function streamChecksWhileLoading(pins: PinFrontMatter[], policy: Policy)
       pinCitations = checkNodePinCitations(rec.path, typeof d.baseline === "string" ? d.baseline : undefined, refs, pinMap);
       if (pinCitations.length > 0) pinIssuesByPath.set(rec.path, pinCitations);
     }
-    if (schema.length || content.length || quoteIss.length || subagents.length || (plainWriting && plainWriting.length) || (pinCitations && pinCitations.length)) {
+    const recSha = recordContentSha256(rec);
+    const webBody = kind === "web-digest" || kind === "web-topic" ? rec.body : undefined;
+    const rawData = rec.data && typeof rec.data === "object" ? (rec.data as Record<string, unknown>) : undefined;
+    const agObj = rawData?.agent && typeof rawData.agent === "object" && !Array.isArray(rawData.agent) ? (rawData.agent as { protocol_version?: unknown }) : undefined;
+    const mentionedPriorIds =
+      (kind === "finding" || kind === "graveyard") && requiresPriorWorkCitation(agObj, rawData?.created)
+        ? extractMentionedPriorIds(rawData, rec.body)
+        : undefined;
+    if (schema.length || content.length || quoteIss.length || subagents.length || (plainWriting && plainWriting.length) || (pinCitations && pinCitations.length) || webBody !== undefined || mentionedPriorIds !== undefined) {
       results.set(rec, {
         schema: schema.length ? schema : EMPTY_ISSUES,
         content: content.length ? content : EMPTY_ISSUES,
@@ -179,9 +344,12 @@ export function streamChecksWhileLoading(pins: PinFrontMatter[], policy: Policy)
         subagents: subagents.length ? subagents : EMPTY_ISSUES,
         plainWriting: plainWriting ? (plainWriting.length ? plainWriting : EMPTY_ISSUES) : undefined,
         pinCitations: pinCitations ? (pinCitations.length ? pinCitations : EMPTY_ISSUES) : EMPTY_ISSUES,
+        sha256: recSha,
+        webBody,
+        mentionedPriorIds,
       });
     } else {
-      results.set(rec, EMPTY_PRECHECKED);
+      results.set(rec, { ...EMPTY_PRECHECKED, sha256: recSha });
     }
     rec.body = "";
     rec.data = compactFrontMatter(kind, rec.data);
@@ -228,6 +396,18 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
     issues.push(...validateRecord(kind, rec));
     issues.push(...lintContent(rec.body, rec.path, policy.contentLint));
     issues.push(...lintQuotes(rec.body, rec.path, pins, quotes));
+  }
+  for (const [kind, rec] of allRecords) {
+    if (kind === "person" || kind === "withdrawal") continue;
+    const d = rec.data as { id?: unknown; created?: unknown; agent?: unknown } | undefined;
+    const ag = d?.agent && typeof d.agent === "object" && !Array.isArray(d.agent) ? (d.agent as Record<string, unknown>) : undefined;
+    if (!ag) continue;
+    if (typeof d?.id === "string" && GUARDRAIL_DISCLOSURE_PRE_CUTOFF_MERGED.has(d.id) && !isProtocolAtLeast(ag.protocol_version, "0.3.5")) {
+      continue;
+    }
+    if (requiresGuardrailDisclosure(ag, d?.created) && typeof ag.guardrail_encountered !== "boolean") {
+      issues.push(err(rec.path, "agent.guardrail_encountered.required", "agent.guardrail_encountered (true | false) is required from protocol 0.3.5 / 2026-12-15"));
+    }
   }
   for (const t of repo.tasks) {
     const n = /^TASK-(\d+)$/.exec(String(t.data.id ?? ""));
@@ -281,6 +461,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
     issues.push(...checkPlainWritingAll(repo));
   }
   issues.push(...validateGovernance(repo.governance));
+  issues.push(...validatePointsPolicy(policy));
   issues.push(...validateThroughput(policy, repo.governance));
   issues.push(...checkBaselineCurrent(repo));
   const index = indexRepo(repo);
@@ -300,8 +481,159 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
     issues.push(...checkCycles(links, policy, index));
     issues.push(...checkRequiredLinks(index, links));
   }
-  issues.push(...validateFollowUps(repo, policy, index));
+  issues.push(...validateFollowUps(repo, policy, index, opts.cache, opts.tiers));
   issues.push(...checkImplementerContext(repo, opts.implementerContext));
+  let streamOpts: { shaByPath: Map<string, string>; webBodyByPath: Map<string, string> } | undefined;
+  if (opts.prechecked) {
+    const shaByPath = new Map<string, string>();
+    const webBodyByPath = new Map<string, string>();
+    for (const [, rec] of allRecords) {
+      const done = opts.prechecked.get(rec);
+      if (done?.sha256) shaByPath.set(rec.path, done.sha256);
+      if (done?.webBody !== undefined) webBodyByPath.set(rec.path, done.webBody);
+    }
+    streamOpts = { shaByPath, webBodyByPath };
+  }
+  issues.push(...validateKnowledgeWeb(repo, policy, streamOpts));
+  issues.push(...checkPriorWorkCitations(repo, opts.prechecked));
+  return issues;
+}
+
+interface PriorAnchorEntry {
+  id: string;
+  kind: "finding" | "graveyard" | "coverage";
+  date: string;
+  seq: number;
+  lease: string | null;
+}
+
+export function prefixOfRecordId(id: string): string {
+  const idx = id.indexOf("-");
+  return idx > 0 ? id.slice(0, idx) : id;
+}
+
+export function seqOfRecordId(id: string): number {
+  const m = /-(\d+)$/.exec(id);
+  return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
+}
+
+function allAnchorsForIndex(data: Record<string, unknown>): string[] {
+  const out = new Set<string>();
+  if (Array.isArray(data.targets)) for (const t of data.targets) if (typeof t === "string" && (SPECIFIC_ANCHOR_RE.test(t) || FALLBACK_ANCHOR_RE.test(t))) out.add(t);
+  if (typeof data.subject === "string" && (SPECIFIC_ANCHOR_RE.test(data.subject) || FALLBACK_ANCHOR_RE.test(data.subject))) out.add(data.subject);
+  if (Array.isArray(data.links)) {
+    for (const l of data.links) {
+      if (!l || typeof l !== "object") continue;
+      const lt = (l as { type?: unknown }).type;
+      const tgt = (l as { target?: unknown }).target;
+      if (typeof tgt === "string" && (lt === "about" || lt === "refutes") && (SPECIFIC_ANCHOR_RE.test(tgt) || FALLBACK_ANCHOR_RE.test(tgt))) out.add(tgt);
+    }
+  }
+  return [...out];
+}
+
+/**
+ * Enforce that new findings and graveyard records (protocol >= 0.3.7 or created >= PRIOR_WORK_CITATION_FROM) targeting
+ * an anchor that already has strictly earlier non-withdrawn findings or graveyard null-results cite at least one prior
+ * record (`FND-*`, `GRV-*`, or `COV-*`) on that target so swarm submissions build on existing known knowledge.
+ */
+export function checkPriorWorkCitations(
+  repo: RepoContent,
+  prechecked?: WeakMap<RecordFile<unknown>, PrecheckedRecord>,
+): Issue[] {
+  const candidates: { kind: "finding" | "graveyard"; rec: RecordFile<unknown> }[] = [];
+  for (const b of repo.findings) {
+    if (b.withdrawal) continue;
+    const d = b.finding.data as unknown as Record<string, unknown>;
+    const ag = d.agent && typeof d.agent === "object" && !Array.isArray(d.agent) ? (d.agent as { protocol_version?: unknown }) : undefined;
+    if (requiresPriorWorkCitation(ag, d.created)) candidates.push({ kind: "finding", rec: b.finding });
+  }
+  for (const g of repo.graveyard) {
+    const d = g.data as unknown as Record<string, unknown>;
+    const ag = d.agent && typeof d.agent === "object" && !Array.isArray(d.agent) ? (d.agent as { protocol_version?: unknown }) : undefined;
+    if (requiresPriorWorkCitation(ag, d.created)) candidates.push({ kind: "graveyard", rec: g });
+  }
+  if (candidates.length === 0) return [];
+
+  const byAnchor = new Map<string, PriorAnchorEntry[]>();
+  const addEntry = (data: Record<string, unknown>, kind: PriorAnchorEntry["kind"]) => {
+    const id = typeof data.id === "string" ? data.id : "";
+    if (!id) return;
+    const date = typeof data.created === "string" ? data.created.slice(0, 10) : "";
+    const lease = typeof data.lease === "string" && data.lease ? data.lease : null;
+    const entry: PriorAnchorEntry = { id, kind, date, seq: seqOfRecordId(id), lease };
+    for (const a of allAnchorsForIndex(data)) {
+      let arr = byAnchor.get(a);
+      if (!arr) {
+        arr = [];
+        byAnchor.set(a, arr);
+      }
+      arr.push(entry);
+    }
+  };
+  for (const b of repo.findings) {
+    if (!b.withdrawal) addEntry(b.finding.data as unknown as Record<string, unknown>, "finding");
+  }
+  for (const g of repo.graveyard) addEntry(g.data as unknown as Record<string, unknown>, "graveyard");
+  for (const c of repo.coverage) addEntry(c.data as unknown as Record<string, unknown>, "coverage");
+
+  const issues: Issue[] = [];
+  for (const { kind, rec } of candidates) {
+    const d = rec.data as Record<string, unknown>;
+    const id = typeof d.id === "string" ? d.id : "";
+    const anchors = recordTargetAnchors(d);
+    if (anchors.length === 0) continue;
+    const recDate = typeof d.created === "string" ? d.created.slice(0, 10) : "";
+    const recPrefix = prefixOfRecordId(id);
+    const recSeq = seqOfRecordId(id);
+    const recLease = typeof d.lease === "string" && d.lease ? d.lease : null;
+
+    const priorOlderDayIds = new Set<string>();
+    const priorSameDayIds = new Set<string>();
+    const priorAcceptableIds = new Set<string>();
+    let firstOlderAnchor: string | null = null;
+    let firstSameDayAnchor: string | null = null;
+    for (const a of anchors) {
+      for (const e of byAnchor.get(a) ?? []) {
+        if (e.id === id) continue;
+        if (recLease && e.lease === recLease) continue;
+        const isOlderDay = Boolean(e.date && recDate && e.date < recDate);
+        const sameDay = Boolean(e.date && recDate && e.date === recDate);
+        const samePrefix = prefixOfRecordId(e.id) === recPrefix;
+        const isSameDayEarlierSeq = sameDay && samePrefix && e.seq < recSeq;
+        const isSameDayCrossPrefix = sameDay && !samePrefix;
+        if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
+        priorAcceptableIds.add(e.id);
+        if (e.kind === "finding" || e.kind === "graveyard") {
+          if (isOlderDay) {
+            priorOlderDayIds.add(e.id);
+            firstOlderAnchor ??= a;
+          } else if (isSameDayEarlierSeq) {
+            priorSameDayIds.add(e.id);
+            firstSameDayAnchor ??= a;
+          }
+        }
+      }
+    }
+    if (priorOlderDayIds.size === 0 && priorSameDayIds.size === 0) continue;
+
+    const mentioned = prechecked?.get(rec)?.mentionedPriorIds ?? extractMentionedPriorIds(d, rec.body);
+    const citedAny = mentioned.some((m) => m !== id && priorAcceptableIds.has(m));
+    if (!citedAny) {
+      const strictOlder = priorOlderDayIds.size > 0;
+      const examples = [...(strictOlder ? priorOlderDayIds : priorSameDayIds)].slice(0, 5);
+      const anchor = (strictOlder ? firstOlderAnchor : firstSameDayAnchor) ?? anchors[0];
+      const where = kind === "finding" ? "front-matter links (type cites or refines) or prior_art" : "front-matter links (type cites or refines) or the graveyard summary/body";
+      const issueFn = strictOlder ? err : flag;
+      issues.push(
+        issueFn(
+          rec.path,
+          "prior-work.citation-required",
+          `target ${anchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)`,
+        ),
+      );
+    }
+  }
   return issues;
 }
 

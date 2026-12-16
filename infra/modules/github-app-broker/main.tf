@@ -18,6 +18,14 @@ locals {
   # "queue" once both IDs are set (after the key import, key-rotation runbook); "bot" until then.
   queue_app = var.queue_app_id != "" && var.queue_installation_id != "" ? "queue" : "bot"
 
+  # Merge train (ADR 5098): its own App (merge_train_app = "train"), or for the first run the queue App, whose key is
+  # already imported and which is already a bypass actor on Ruleset M (owner decision 2026-12-14). The scope stays within
+  # what that App holds: the queue App has no checks or merge_queues permission, so the train then reads those through
+  # what contents and pull_requests read give it, and confirms each gate's App over REST before a batch.
+  train_app         = var.merge_train_app == "queue" ? "queue" : "train"
+  train_read        = var.merge_train_app == "queue" ? { contents = "read", pull_requests = "read" } : { contents = "read", pull_requests = "read", checks = "read", merge_queues = "read" }
+  train_permissions = var.merge_train_mode == "live" ? merge(local.train_read, { contents = "write", pull_requests = "write" }) : local.train_read
+
   hygiene_permissions = merge(
     { contents = "read", checks = "write", issues = "write", pull_requests = "write", discussions = "write" },
     var.verify_merge_group_ci ? { actions = "read", merge_queues = "read" } : {},
@@ -45,19 +53,25 @@ locals {
     # API host bug reports (POST /api/v1/reports/bug, MCP report_bug): issues only, never pre-launch-gated.
     reporter     = { enabled = true, app = "bot", caller = var.callers.reporter, mode = "installation-token", permissions = { issues = "write" } }
     orchestrator = { enabled = var.enable_orchestrator, app = "orchestrator", caller = var.callers.orchestrator, mode = "installation-token", permissions = { contents = "write", pull_requests = "write", issues = "write", discussions = "write" } }
+    # Merge-train host (ADR 5098): read-only in dry-run; contents and pull_requests write only when live.
+    train = { enabled = var.enable_merge_train, app = local.train_app, caller = var.callers.train, mode = "installation-token", permissions = local.train_permissions }
     # broker-backup is disabled (owner decision): no caller exists.
   }
   # One read-only broker per extra reader App (var.reader_apps): the gate spreads its reads over all of them.
   reader_broker_defs = { for app, ids in var.reader_apps : "hygiene-read-${app}" => { enabled = true, app = app, caller = aws_iam_role.fn["hygiene"].arn, mode = "installation-token", permissions = { contents = "read", pull_requests = "read" } } }
   broker_defs        = merge(local.fixed_broker_defs, local.reader_broker_defs)
-  # Brokers the gate may ask for a read token, in the order it lists them.
-  hygiene_read_brokers = [for k in concat(["hygiene-read"], sort(keys(local.reader_broker_defs))) : k if contains(keys(local.brokers), k)]
-  app_keys             = merge(var.app_keys, { for app, ids in var.reader_apps : "${app}-1" => { app = app } })
-  active_keys          = merge(var.active_keys, { for app, ids in var.reader_apps : app => "${app}-1" })
-  brokers              = { for k, v in local.broker_defs : k => v if v.enabled }
+  # Brokers the gate may ask for a read token: dedicated reader_apps only when configured (leaving the queue App to
+  # merge-queue), else falling back to hygiene-read when enabled.
+  hygiene_read_candidates = length(var.reader_apps) > 0 ? sort(keys(local.reader_broker_defs)) : ["hygiene-read"]
+  hygiene_read_brokers    = [for k in local.hygiene_read_candidates : k if contains(keys(local.brokers), k)]
+  # The train App's key exists only while the train is enabled (ADR 5098).
+  train_keyed = var.enable_merge_train && var.merge_train_app == "train"
+  app_keys    = merge(var.app_keys, { for app, ids in var.reader_apps : "${app}-1" => { app = app } }, local.train_keyed ? { "train-1" = { app = "train" } } : {})
+  active_keys = merge(var.active_keys, { for app, ids in var.reader_apps : app => "${app}-1" }, local.train_keyed ? { train = "train-1" } : {})
+  brokers     = { for k, v in local.broker_defs : k => v if v.enabled }
 
   # Key-policy principals allowed to sign with each App's key.
-  signers = { for app in concat(["bot", "orchestrator", "queue"], keys(var.reader_apps)) : app => [for k, r in aws_iam_role.broker : r.arn if local.brokers[k].app == app] }
+  signers = { for app in concat(["bot", "orchestrator", "queue", "train"], keys(var.reader_apps)) : app => [for k, r in aws_iam_role.broker : r.arn if local.brokers[k].app == app] }
   # Everything an administrator needs, including GetParametersForImport/ImportKeyMaterial; no Sign/Verify.
   kms_admin_actions = [
     "kms:Create*", "kms:Describe*", "kms:Enable*", "kms:List*", "kms:Put*", "kms:Update*", "kms:Revoke*",
@@ -69,12 +83,13 @@ locals {
     bot          = { app_id = var.bot_app_id, installation_id = var.bot_installation_id }
     orchestrator = { app_id = var.orchestrator_app_id, installation_id = var.orchestrator_installation_id }
     queue        = { app_id = var.queue_app_id, installation_id = var.queue_installation_id }
+    train        = { app_id = var.train_app_id, installation_id = var.train_installation_id }
   }, var.reader_apps)
 
   fn_names = toset(["webhook-ingest", "hygiene", "merge-queue", "reconciler", "sweeper"])
   zips     = merge({ for n in local.fn_names : n => "${var.lambda_dist_dir}/${n}.zip" }, { broker = "${var.lambda_dist_dir}/broker.zip" })
 
-  queue_arns = [for a in [var.jobs_queue_arn, var.orchestrator_events_queue_arn] : a if a != null && a != ""]
+  queue_arns = [for a in [var.jobs_queue_arn, var.orchestrator_events_queue_arn, var.train_events_queue_arn] : a if a != null && a != ""]
 
   # Exactly the REQUIRED_ENV of each infra/lambdas/<name>/main.ts (AWS_REGION is set by Lambda itself),
   # plus the common env on aws_lambda_function.fn. A queue that does not exist yet is "disabled".
@@ -84,6 +99,7 @@ locals {
       AUDIT_BUCKET                = aws_s3_bucket.audit.bucket
       JOB_QUEUE_URL               = var.jobs_queue_url == null ? "disabled" : var.jobs_queue_url
       ORCHESTRATOR_QUEUE_URL      = var.orchestrator_events_queue_url == null ? "disabled" : var.orchestrator_events_queue_url
+      TRAIN_QUEUE_URL             = var.train_events_queue_url == null ? "disabled" : var.train_events_queue_url
       HYGIENE_FUNCTION_NAME       = "${var.name_prefix}-hygiene"
       MERGE_QUEUE_FUNCTION_NAME   = "${var.name_prefix}-merge-queue"
       SITE_DEPLOYER_FUNCTION_NAME = var.site_deployer_function_name
@@ -102,8 +118,19 @@ locals {
       READ_BROKER_FUNCTION_NAME = join(",", [for k in local.hygiene_read_brokers : "${var.name_prefix}-broker-${k}"])
     }
     "merge-queue" = {
-      BROKER_FUNCTION_NAME  = "${var.name_prefix}-broker-merge"
-      HYGIENE_FUNCTION_NAME = "${var.name_prefix}-hygiene"
+      BROKER_FUNCTION_NAME   = "${var.name_prefix}-broker-merge"
+      HYGIENE_FUNCTION_NAME  = "${var.name_prefix}-hygiene"
+      QUEUE_CI_BUCKET        = aws_s3_bucket.audit.bucket
+      WAIT_FOR_CHECKS        = "true"
+      REQUIRE_CI_MERGE_GROUP = "true"
+      MAX_QUEUE_REMOVALS     = "5"
+      MAX_SCAN_PAGES         = "50"
+      MAX_ENQUEUE_PER_RUN    = "250"
+      MAX_API_CALLS_PER_RUN  = "1500"
+      DIRECT_MERGE_RECORDS   = "false"
+      DIRECT_MERGE_PACE_MS   = "150"
+      # ADR 5098: leave record-only PRs to the merge train. Exclusive with DIRECT_MERGE_RECORDS (the Lambda refuses both).
+      HAND_OFF_RECORDS_TO_TRAIN = tostring(var.merge_train_handoff)
     }
     reconciler = {
       BROKER_FUNCTION_NAME  = "${var.name_prefix}-broker-reconciler"
@@ -111,8 +138,13 @@ locals {
       CHECKPOINT_BUCKET     = aws_s3_bucket.audit.bucket
     }
     sweeper = {
-      BROKER_FUNCTION_NAME = "${var.name_prefix}-broker-sweeper"
-      CHECKPOINT_BUCKET    = aws_s3_bucket.audit.bucket
+      BROKER_FUNCTION_NAME     = "${var.name_prefix}-broker-sweeper"
+      CHECKPOINT_BUCKET        = aws_s3_bucket.audit.bucket
+      MAX_API_CALLS_PER_RUN    = "2500"
+      RESWEEP_INTERVAL_MINUTES = "45"
+      CONFLICT_CLOSE_DAYS      = "0.25"
+      STALE_WARN_DAYS          = "0.25"
+      STALE_CLOSE_DAYS         = "0.5"
     }
   }
   fn_settings = {
@@ -126,10 +158,13 @@ locals {
     # 26/30 s and sweeper 241/256 MB. Hygiene is the costly one (about 930,000 billed seconds a day), so it gets
     # 3 GB rather than more.
     "webhook-ingest" = { memory = 512, timeout = 60, reserved = var.webhook_reserved_concurrency }
-    hygiene          = { memory = 3072, timeout = 300, reserved = -1 }
-    "merge-queue"    = { memory = 512, timeout = 300, reserved = var.merge_queue_reserved_concurrency }
-    reconciler       = { memory = 512, timeout = 300, reserved = 1 }
-    sweeper          = { memory = 1024, timeout = 600, reserved = 1 }
+    # Raised 2026-12-15 to 8192 MB: with the merge train asking for verdicts 10 PRs at a time (ADR 5098) a typical
+    # invocation used 1,900 MB and some reached 3,070/3,072 MB and died with Runtime.OutOfMemory; the train then
+    # parks those PRs for two minutes, and verdicts took one to two minutes.
+    hygiene       = { memory = 8192, timeout = 300, reserved = -1 }
+    "merge-queue" = { memory = 512, timeout = 300, reserved = var.merge_queue_reserved_concurrency }
+    reconciler    = { memory = 512, timeout = 300, reserved = 1 }
+    sweeper       = { memory = 1024, timeout = 600, reserved = 1 }
   }
 }
 
@@ -310,7 +345,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "audit" {
     }
   }
   dynamic "rule" {
-    for_each = toset(["reconciler/", "sweeper/"])
+    for_each = toset(["reconciler/", "sweeper/", "merge-queue/"])
     content {
       id     = "checkpoint-versions-${trimsuffix(rule.value, "/")}"
       status = "Enabled"
@@ -491,6 +526,8 @@ resource "aws_iam_role_policy" "merge_queue" {
       { Sid = "BrokerMergeOnly", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function.broker["merge"].arn },
       # Gate backstop (ADR 5034): ask hygiene again for the gate of a merge group at the head of the queue.
       { Sid = "GroupGateViaHygiene", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function.fn["hygiene"].arn },
+      { Sid = "ScanCursor", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.audit.arn}/merge-queue/*" },
+      { Sid = "ScanCursorList", Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.audit.arn, Condition = { StringLike = { "s3:prefix" = ["merge-queue/*"] } } },
       { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["merge-queue"].arn}:*" }
     ]
   })
@@ -542,9 +579,10 @@ resource "aws_lambda_function" "fn" {
   reserved_concurrent_executions = local.fn_settings[each.key].reserved
 
   # The gate unpacks each PR head and merge group under /tmp and a warm instance keeps them: on 2026-12-13 the default
-  # 512 MB filled and it failed with ENOSPC on most merge groups until the size was raised.
+  # 512 MB filled and it failed with ENOSPC on most merge groups until the size was raised. The sweeper unpacks main
+  # once per run: more than the 1 GiB lib/tar.ts allows, as every small file takes whole disk blocks.
   ephemeral_storage {
-    size = each.key == "hygiene" ? 10240 : 512
+    size = lookup({ hygiene = 10240, sweeper = 3072 }, each.key, 512)
   }
 
   environment {
@@ -570,6 +608,16 @@ resource "aws_lambda_function" "fn" {
 resource "aws_lambda_function_url" "webhook" {
   function_name      = aws_lambda_function.fn["webhook-ingest"].function_name
   authorization_type = "NONE"
+}
+
+# Merge train (ADR 5098): the train host's role may invoke hygiene synchronously for train.verdict. Hygiene's handler
+# answers that kind with an evaluation only (no check run, label or comment).
+resource "aws_lambda_permission" "hygiene_train_verdict" {
+  count         = var.enable_merge_train ? 1 : 0
+  statement_id  = "merge-train-verdict"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.fn["hygiene"].function_name
+  principal     = var.callers.train
 }
 
 resource "aws_lambda_permission" "webhook_url" {

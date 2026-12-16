@@ -17,8 +17,8 @@ locals {
   canonical  = var.site_hostnames[0]
   # 03 §2.3 A: dynamic routes go to the API host. /findings/FND-* is a fallback (origin group, below).
   api_paths = ["/api/*", "/auth/*", "/internal/*", "/healthz"]
-  # 03 §2.3 A: content security policy for the site.
-  site_csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  # 03 §2.3 A: content security policy for the site (plus read-only BTC/USD spot endpoints for the homepage ticker).
+  site_csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.coinbase.com https://mempool.space; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
   lambda_arn          = "arn:aws:lambda:${var.region}:${local.account_id}:function"
   deployer_fn         = "${var.name_prefix}-site-deployer"
@@ -65,6 +65,7 @@ locals {
     JOB_QUOTA_PER_DAY = tostring(var.job_quota_per_day)
     # Bug reports file through broker-reporter (issues: write); ISSUE_FILER set to 0 turns it off.
     BROKER_REPORTER_FUNCTION_NAME = var.broker_reporter_function_name
+    CONTENT_SYNC_MIN_GAP_SECONDS  = "120"
     SNAPSHOT_LOCK_DAYS            = tostring(var.snapshot_lock_days)
     # Read by the AWS SDK for Go v1 (Litestream 0.3): use s3.us-east-1.amazonaws.com, not the global endpoint.
     AWS_S3_US_EAST_1_REGIONAL_ENDPOINT = "regional"
@@ -601,6 +602,70 @@ resource "aws_wafv2_web_acl" "site" {
     }
   }
 
+  rule {
+    name     = "rate-limit-internal"
+    priority = 60
+    action {
+      block {}
+    }
+    statement {
+      rate_based_statement {
+        limit              = 300
+        aggregate_key_type = "IP"
+        scope_down_statement {
+          byte_match_statement {
+            search_string         = "/internal/"
+            positional_constraint = "STARTS_WITH"
+            field_to_match {
+              uri_path {}
+            }
+            text_transformation {
+              priority = 0
+              type     = "LOWERCASE"
+            }
+          }
+        }
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-waf-rate-internal"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  rule {
+    name     = "rate-limit-findings"
+    priority = 70
+    action {
+      block {}
+    }
+    statement {
+      rate_based_statement {
+        limit              = 1000
+        aggregate_key_type = "IP"
+        scope_down_statement {
+          byte_match_statement {
+            search_string         = "/findings/"
+            positional_constraint = "STARTS_WITH"
+            field_to_match {
+              uri_path {}
+            }
+            text_transformation {
+              priority = 0
+              type     = "LOWERCASE"
+            }
+          }
+        }
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-waf-rate-findings"
+      sampled_requests_enabled   = true
+    }
+  }
+
   visibility_config {
     cloudwatch_metrics_enabled = true
     metric_name                = "${var.name_prefix}-site-waf"
@@ -872,12 +937,13 @@ resource "aws_security_group" "api" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "api_from_cloudfront" {
+  count             = var.vpc_origin_service_sg_id == "" ? 1 : 0
   security_group_id = aws_security_group.api.id
   ip_protocol       = "tcp"
   from_port         = var.api_port
   to_port           = var.api_port
   prefix_list_id    = data.aws_ec2_managed_prefix_list.cloudfront_origin.id
-  description       = "CloudFront origin-facing prefix list"
+  description       = "CloudFront origin-facing prefix list (until VPC-origin service SG is set)"
 }
 
 # AWS creates the CloudFront-VPCOrigins-Service-SG in this VPC when the VPC origin is created. Set its ID
@@ -1072,8 +1138,13 @@ resource "aws_instance" "api" {
   iam_instance_profile        = aws_iam_instance_profile.api.name
   # No key pair: admin access is SSM Session Manager only (03 §2.3 A).
 
-  credit_specification {
-    cpu_credits = "standard" # override the account's t4g `unlimited` default (03 §1.4, T-06)
+  # CPU credits exist only on burstable (t*) types: keep `standard` there to override the account's t4g `unlimited`
+  # default (03 §1.4, T-06); other types have no credit setting.
+  dynamic "credit_specification" {
+    for_each = startswith(var.instance_type, "t") ? [1] : []
+    content {
+      cpu_credits = "standard"
+    }
   }
 
   metadata_options {

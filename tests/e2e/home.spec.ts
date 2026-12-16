@@ -293,11 +293,67 @@ test("situation report: five counters that link onward, plural-correct labels, d
   await expect(defs.locator("[data-counter]")).toHaveCount(5);
 });
 
-test("sections follow the mockup's order, then what the old page had that a newcomer needs", async ({ page }) => {
+test("work done: total agent tasks plus questions asked and answered, and what came back, with the split shown as a bar and as text", async ({ page }) => {
+  await page.goto("/");
+  const sec = page.locator("section[aria-labelledby='work-done']");
+  await expect(sec.locator("h2")).toHaveText("Work done");
+  const cells = sec.locator(".sitrep-cell");
+  await expect(cells).toHaveCount(6);
+  expect(await cells.evaluateAll((els) => els.map((a) => a.getAttribute("data-done-cell")))).toEqual(["agent tasks", "questions asked", "questions answered", "findings filed", "nothing-found results", "reviews written"]);
+  expect(await cells.evaluateAll((els) => els.map((a) => a.getAttribute("href")))).toEqual(["/activity/", "/board/", "/board/", "/findings/", "/graveyard/", "/findings/"]);
+  const n = (await cells.locator(".sitrep-n").allTextContents()).map((t) => Number(t.replace(/,/g, "")));
+  expect(n).toHaveLength(6);
+  expect(n.every((v) => Number.isInteger(v) && v >= 0)).toBe(true);
+  const agentTasks = n[0]!, asked = n[1]!, answered = n[2]!;
+  expect(asked).toBeGreaterThan(0);
+  expect(answered).toBeLessThanOrEqual(asked);
+  expect(agentTasks).toBeGreaterThanOrEqual(asked + n[3]! + n[4]! + n[5]!);
+  // The funnel: up to four rows; in each the written parts add up to the row's total, and the first row is the questions asked.
+  const rows = sec.locator("[data-funnel-row]");
+  const keys = await rows.evaluateAll((els) => els.map((li) => li.getAttribute("data-funnel-row")));
+  expect(keys.length).toBeGreaterThanOrEqual(2);
+  expect(keys).toEqual(["questions", "records", "findings", "accepted"].slice(0, keys.length));
+  const toN = (t: string) => Number(t.replace(/,/g, ""));
+  for (let k = 0; k < keys.length; k++) {
+    const row = rows.nth(k);
+    const total = toN(await row.locator(".funnel-head strong").innerText());
+    const parts = (await row.locator("[data-funnel-part] strong").allTextContents()).map(toN);
+    expect(parts.reduce((a, b) => a + b, 0)).toBe(total);
+    expect(await row.locator("svg rect").count()).toBe(parts.filter((v) => v > 0).length);
+    await expect(row.locator("svg")).toHaveAttribute("aria-label", /\d/);
+    if (k === 0) expect(total).toBe(asked);
+  }
+  // The last row always lists the five severity levels, zero or not.
+  if (keys.includes("accepted")) expect(await rows.nth(3).locator("[data-funnel-part]").evaluateAll((els) => els.slice(0, 5).map((li) => li.getAttribute("data-funnel-part")))).toEqual(["critical", "high", "medium", "low", "informational"]);
+  // Elsewhere a part with a zero count is left out (the fixture has no answered question).
+  const answeredPart = rows.nth(0).locator("[data-funnel-part='answered'] strong");
+  if (answered > 0) await expect(answeredPart).toHaveText(answered.toLocaleString("en-US"));
+  else await expect(answeredPart).toHaveCount(0);
+  // Each row starts further right than the one above: the block narrows.
+  const lefts = await rows.evaluateAll((els) => els.map((li) => Math.round(li.getBoundingClientRect().left)));
+  for (let k = 1; k < lefts.length; k++) expect(lefts[k]).toBeGreaterThan(lefts[k - 1]!);
+  // One row at desktop width, positioned first right under the hero (above the situation report).
+  const tops = await cells.evaluateAll((els) => els.map((a) => Math.round(a.getBoundingClientRect().top)));
+  expect(new Set(tops).size).toBe(1);
+  const sitrepTop = await page.locator("section[aria-labelledby='counters']").evaluate((el) => el.getBoundingClientRect().top);
+  expect(tops[0]).toBeLessThan(sitrepTop);
+  const defs = sec.locator("details");
+  await expect(defs).toHaveJSProperty("open", false);
+  await expect(defs.locator("[data-counter]")).toHaveCount(6);
+});
+
+test("sections follow the topline-first order: Work done, Situation report, Topological breakdown, then findings & onboarding", async ({ page }) => {
   await page.goto("/");
   // The fixture has one notice, so the Notices block is shown; it is left out when there are none.
   await expect(page.locator("main h2")).toHaveText([
-    "Give this line to your AI agent", "Situation report", "Latest accepted findings", "High and critical claims under review", "How it works", "Notices",
+    "Give this line to your AI agent",
+    "Work done",
+    "Situation report",
+    "Topological breakdown by security perimeter",
+    "Latest accepted findings",
+    "High and critical claims under review",
+    "How it works",
+    "Notices",
   ]);
   const latest = page.locator("section[aria-labelledby='latest']");
   await expect(latest.locator(".home-id").first()).toHaveAttribute("href", /^\/findings\/FND-\d+\/$/);
@@ -312,6 +368,33 @@ test("sections follow the mockup's order, then what the old page had that a newc
     expect(Math.abs((await x("#latest")) - (await x("#hero-title")))).toBeLessThan(1);
     expect(Math.abs((await x("#steps")) - (await x("main figure")))).toBeLessThan(1);
   }
+});
+
+test("homepage topological deep dive isolates BIP & Core Consensus / Core Node from Auxiliary Applications and reconciles accepted counts", async ({ page }) => {
+  await page.goto("/");
+  const topo = page.locator("[data-home-topology]");
+  await expect(topo).toBeVisible();
+  await expect(topo).not.toContainText(BANNED);
+
+  const corePerim = topo.locator("[data-home-perimeter='core']");
+  const auxPerim = topo.locator("[data-home-perimeter='auxiliary']");
+  await expect(corePerim).toBeVisible();
+  await expect(auxPerim).toBeVisible();
+  await expect(topo.locator("[data-home-isolation-boundary]")).toBeVisible();
+
+  await expect(corePerim.locator("[data-home-zone='core-protocol']")).toHaveCount(1);
+  await expect(corePerim.locator("[data-home-zone='core-consensus']")).toHaveCount(1);
+  await expect(corePerim.locator("[data-home-zone='core-node']")).toHaveCount(1);
+  await expect(auxPerim.locator("[data-home-zone='auxiliary-apps']")).toHaveCount(1);
+
+  // Attribution bar in Situation report reconciles to the exact accepted-findings counter
+  const acceptedCount = Number(
+    ((await page.locator("[data-counter-cell='accepted findings'] .sitrep-n").textContent()) ?? "0").replace(/,/g, ""),
+  );
+  const attribNums = (await page.locator("[data-findings-attribution] [data-attrib-part] strong").allTextContents()).map((s) =>
+    Number(s.replace(/,/g, "")),
+  );
+  expect(attribNums.reduce((a, b) => a + b, 0)).toBe(acceptedCount);
 });
 
 test("390px: one column in reading order, readable figure labels, a clean counter grid, nothing sideways", async ({ page }) => {
@@ -335,12 +418,105 @@ test("390px: one column in reading order, readable figure labels, a clean counte
     return [...svg.querySelectorAll("text")].filter((t) => getComputedStyle(t).display !== "none").filter((t) => { const r = t.getBoundingClientRect(); return r.left < box.left - 0.5 || r.right > box.right + 0.5; }).length;
   });
   expect(clipped).toBe(0);
-  // Counters: two columns, the fifth spans the row.
-  const cells = await page.locator(".sitrep > li").evaluateAll((els) => els.map((li) => { const r = li.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.width)]; }));
-  expect(cells[0][0]).toBe(cells[2][0]);
-  expect(cells[1][0]).toBe(cells[3][0]);
-  expect(cells[4][1]).toBeGreaterThan(cells[0][1] * 1.9);
+  // Counter grids use two columns on phones: Work done (6 cells = 3x2), Situation report (5 cells = 2x2 + full-width 5th).
+  const workCells = await page.locator('section[aria-labelledby="work-done"] .sitrep > li').evaluateAll((els) => els.map((li) => {
+    const rect = li.getBoundingClientRect();
+    return { left: Math.round(rect.left), width: Math.round(rect.width) };
+  }));
+  expect(workCells).toHaveLength(6);
+  expect(workCells[0]!.left).toBeLessThan(workCells[1]!.left);
+  expect(workCells[2]!.left).toBe(workCells[0]!.left);
+  expect(workCells[3]!.left).toBe(workCells[1]!.left);
+  expect(workCells[4]!.left).toBe(workCells[0]!.left);
+  expect(workCells[5]!.left).toBe(workCells[1]!.left);
+
+  const sitCells = await page.locator('section[aria-labelledby="counters"] .sitrep > li').evaluateAll((els) => els.map((li) => {
+    const rect = li.getBoundingClientRect();
+    return { left: Math.round(rect.left), width: Math.round(rect.width) };
+  }));
+  expect(sitCells).toHaveLength(5);
+  expect(sitCells[0]!.left).toBeLessThan(sitCells[1]!.left);
+  expect(sitCells[2]!.left).toBe(sitCells[0]!.left);
+  expect(sitCells[3]!.left).toBe(sitCells[1]!.left);
+  expect(sitCells[4]!.left).toBe(sitCells[0]!.left);
+  expect(sitCells[4]!.width).toBeGreaterThan(sitCells[0]!.width * 1.9);
   // The figure's control is a full-size tap target.
   const btn = page.locator("[data-merkle-toggle]");
   if (await btn.isVisible()) expect((await btn.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+});
+
+test("compact weekly Bitcoin prize blurb sits right below the hero with a direct CTA to /prizes/", async ({ page }) => {
+  await page.goto("/");
+  const strip = page.locator("[data-home-prizes]");
+  await expect(strip).toBeVisible();
+  await expect(strip).toContainText(/0\.10 BTC(?: · \$[\d,]+\.\d{2})? \(10M sats\) weekly prizes:/);
+  await expect(strip).toContainText("Rolling Tuesday 9:00 AM ET timer");
+  await expect(strip.locator("[data-prize-exclusion]")).toContainText("The project maintainers, at their sole discretion, reserve the right to withhold any and all prizes.");
+  const cta = strip.locator("a[href='/prizes/']");
+  await expect(cta).toHaveText("View weekly prizes →");
+  expect((await cta.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+});
+
+const PROD_SITE_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.coinbase.com https://mempool.space; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+test("homepage Bitcoin prize strip displays live USD value, updates every 12s under production CSP, and falls back to mempool.space", async ({ page, javaScriptEnabled }) => {
+  test.skip(!javaScriptEnabled, "Live BTC/USD ticker requires client-side JavaScript");
+  const errors: string[] = [];
+  page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+  page.on("pageerror", (e) => errors.push(String(e)));
+
+  await page.clock.install({ time: Date.parse("2026-12-15T15:00:00Z") });
+  await page.addInitScript(() => {
+    (window as unknown as { __SHRINCS_ENABLE_BTC_PRICE__?: boolean }).__SHRINCS_ENABLE_BTC_PRICE__ = true;
+  });
+
+  let coinbaseCalls = 0;
+  await page.route("**/*", async (route) => {
+    const url = route.request().url();
+    if (url === "https://api.coinbase.com/v2/prices/BTC-USD/spot") {
+      coinbaseCalls++;
+      if (coinbaseCalls === 1) {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data: { amount: "95432.10", base: "BTC", currency: "USD" } }) });
+        return;
+      }
+      if (coinbaseCalls === 2) {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data: { amount: "96105.00", base: "BTC", currency: "USD" } }) });
+        return;
+      }
+      await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "unavailable" }) });
+      return;
+    }
+    if (url === "https://mempool.space/api/v1/prices") {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ time: 1797336608, USD: 45483 }) });
+      return;
+    }
+    const res = await route.fetch();
+    const headers = { ...res.headers() };
+    if ((headers["content-type"] ?? "").includes("text/html")) {
+      headers["content-security-policy"] = PROD_SITE_CSP;
+    }
+    await route.fulfill({ response: res, headers });
+  });
+
+  await page.goto("/");
+  const strip = page.locator("[data-home-prizes]");
+  const usdSpan = strip.locator("[data-prize-usd]");
+
+  await expect(usdSpan).toBeVisible();
+  await expect(usdSpan).toHaveText(" · $9,543.21");
+  await expect(usdSpan).toHaveAttribute("title", "Live BTC/USD spot: $95,432.10");
+  await expect(strip).toContainText("0.10 BTC · $9,543.21 (10M sats) weekly prizes:");
+
+  // 12 seconds later: live poll updates the USD amount in place
+  await page.clock.fastForward(12_000);
+  await expect(usdSpan).toHaveText(" · $9,610.50");
+  await expect(usdSpan).toHaveAttribute("title", "Live BTC/USD spot: $96,105.00");
+  await expect(strip).toContainText("0.10 BTC · $9,610.50 (10M sats) weekly prizes:");
+  expect(errors).toEqual([]);
+
+  // Next 12-second tick: Coinbase fails (503), seamlessly falls back to mempool.space under production CSP
+  await page.clock.fastForward(12_000);
+  await expect(usdSpan).toHaveText(" · $4,548.30");
+  await expect(usdSpan).toHaveAttribute("title", "Live BTC/USD spot: $45,483.00");
+  expect(errors.filter((e) => !e.includes("503 (Service Unavailable)"))).toEqual([]);
 });

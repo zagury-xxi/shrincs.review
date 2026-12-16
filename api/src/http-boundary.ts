@@ -1,4 +1,5 @@
 import { Context, Effect, Schema, type Types } from "effect";
+import * as Console from "effect/Console";
 import { HttpRouter, HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { schemaFailurePath } from "./http-schema-path.ts";
 import type { AuthCancellation } from "./auth.ts";
@@ -10,6 +11,7 @@ export interface TaskRequest {
   readonly cancellation?: AuthCancellation;
   readonly headers: HttpServerRequest.HttpServerRequest["headers"];
   readonly path: string;
+  readonly rawPathWithQuery: string;
   readonly query: URLSearchParams;
   readonly requestId: string;
 }
@@ -17,17 +19,49 @@ export interface TaskRequest {
 /** Set once by the global middleware, including for unmatched routes. */
 export const CurrentRequest = Context.Service<TaskRequest>("TaskApi.CurrentRequest");
 
-function apiError(error: unknown): ApiError {
-  if (error instanceof ApiError) return error;
-  if (HttpServerError.isHttpServerError(error) && error.reason._tag === "RouteNotFound") return notFound("route");
-  const path = schemaFailurePath(error);
-  if (path !== undefined) console.error("http.schema_mismatch", path);
-  else console.error(error);
-  return new ApiError("unavailable", "internal-error");
+/**
+ * The error's kind and code, enough to tell a SQLite busy error from a broken invariant. Never its message or stack:
+ * those can embed the URL, params or stored data. Only identifier-shaped tags, names and codes are kept, so a tag or
+ * code built from input is dropped rather than logged.
+ */
+function errorIdentity(error: unknown): { error: string; code?: string | number } {
+  try {
+    if (typeof error !== "object" || error === null) return { error: typeof error };
+    const tag: unknown = (error as { _tag?: unknown })._tag;
+    const name: unknown = error.constructor?.name;
+    const kind = isIdentifier(tag) ? tag : isIdentifier(name) ? name : "object";
+    const code: unknown = (error as { code?: unknown }).code;
+    if (isIdentifier(code) || (typeof code === "number" && Number.isSafeInteger(code))) return { error: kind, code };
+    return { error: kind };
+  } catch {
+    // A proxy or accessor can throw; the log line must still be written.
+    return { error: "unknown" };
+  }
 }
 
-function errorResponse(error: unknown) {
-  const e = apiError(error);
+const isIdentifier = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z_$][\w$.-]{0,63}$/.test(value);
+
+const apiError = Effect.fnUntraced(function* (error: unknown, source: "sync" | "failure" | "defect") {
+  try {
+    if (error instanceof ApiError) return error;
+    if (error instanceof HttpServerError.HttpServerError && error.reason._tag === "RouteNotFound") return notFound("route");
+  } catch {
+    // A thrown proxy or accessor can itself throw during classification.
+    error = undefined;
+  }
+  // Only the server-generated ID and registered route definition are safe, never the URL or params.
+  const context = yield* Effect.context<never>();
+  const requestId = Context.getOrUndefined(context, CurrentRequest)?.requestId;
+  const route = Context.getOrUndefined(context, HttpRouter.RouteContext)?.route;
+  const fields = { requestId, source, method: route?.method, route: route?.path };
+  const path = schemaFailurePath(error);
+  yield* path === undefined
+    ? Console.error("http.unexpected_failure", { ...fields, ...errorIdentity(error) })
+    : Console.error("http.schema_mismatch", path, fields);
+  return new ApiError("unavailable", "internal-error");
+});
+
+function errorResponse(e: ApiError) {
   return HttpServerResponse.raw(JSON.stringify(e.toJSON()), {
     status: e.httpStatus,
     contentType: "application/json",
@@ -37,12 +71,15 @@ function errorResponse(error: unknown) {
 
 /** A started write must finish through its last SQLite write, even after a disconnect. */
 export function finishRequest<R>(work: Effect.Effect<HttpServerResponse.HttpServerResponse, ApiError, R>) {
-  return work.pipe(Effect.catch((e) => Effect.succeed(errorResponse(e))), Effect.uninterruptible);
+  return work.pipe(Effect.catch((e) => Effect.map(apiError(e, "failure"), errorResponse)), Effect.uninterruptible);
 }
 
 /** Synchronous transactions run to completion; only protocol errors are recoverable. */
 export function attemptSync<A>(work: () => A) {
-  return Effect.try({ try: work, catch: apiError });
+  // Mutation replay and MCP consume typed failures before the global handler sees them.
+  return Effect.try({ try: work, catch: (error) => error }).pipe(
+    Effect.catch((error) => Effect.flatMap(apiError(error, "sync"), Effect.fail)),
+  );
 }
 
 export const PUBLIC_BODY_LIMIT = 64 * 1024;
@@ -124,6 +161,7 @@ export function jsonReply(body: unknown, status = 200) {
 function responseHeaders({ request, requestId, path, query }: TaskRequest): Record<string, string> {
   const headers: Record<string, string> = { "X-Request-Id": requestId, "X-Content-Type-Options": "nosniff" };
   const privatePath = path.startsWith("/api/v1/auth") || path.startsWith("/auth") || path.startsWith("/internal")
+    || path.startsWith("/api/v1/missions/graveyard")
     || (path === "/api/v1/leases" && query.get("include_grace") === "1");
   if (privatePath || path.startsWith("/api/v1/me") || path.startsWith("/api/v1/admin")) {
     headers["Cache-Control"] = "no-store";
@@ -216,20 +254,30 @@ export function taskMiddleware(limitInternal: (request: TaskRequest) => void, sh
       const path = requestPath(url.pathname);
       const encoded = routingPath(url.pathname);
       const cancellation = { shutdown, signal: AbortSignal.any([request.signal, shutdown]) };
-      const current = { request, path, cancellation, headers: incoming.headers, query: url.searchParams, requestId: `req_${randomToken(9)}` };
-      const route = encoded === url.pathname ? next : Effect.provideService(
-        next, HttpServerRequest.HttpServerRequest, incoming.modify({ url: encoded + url.search }),
-      );
-      const response = yield* Effect.try({
+      const current = {
+        request,
+        path,
+        rawPathWithQuery: `${url.pathname}${url.search}`,
+        cancellation,
+        headers: incoming.headers,
+        query: url.searchParams,
+        requestId: `req_${randomToken(9)}`,
+      };
+      const handle = Effect.try({
         try: () => {
           if (path === "/internal" || path.startsWith("/internal/")) limitInternal(current);
         },
-        catch: apiError,
+        catch: (error) => error,
       }).pipe(
-        Effect.andThen(Effect.provideService(route, CurrentRequest, current)),
+        Effect.andThen(next),
         // HttpRouter requires its unhandled type marker even when handles is unknown.
-        Effect.catch((e): Effect.Effect<HttpServerResponse.HttpServerResponse, Types.unhandled> => Effect.succeed(errorResponse(e))),
-        Effect.catchDefect((e) => Effect.succeed(errorResponse(e))),
+        Effect.catch((e): Effect.Effect<HttpServerResponse.HttpServerResponse, Types.unhandled> => Effect.map(apiError(e, "failure"), errorResponse)),
+        Effect.catchDefect((e) => Effect.map(apiError(e, "defect"), errorResponse)),
+        // Recover before either provider restores the outer context, including on repaired paths.
+        Effect.provideService(CurrentRequest, current),
+      );
+      const response = yield* encoded === url.pathname ? handle : Effect.provideService(
+        handle, HttpServerRequest.HttpServerRequest, incoming.modify({ url: encoded + url.search }),
       );
       return HttpServerResponse.setHeaders(response, responseHeaders(current));
     }),

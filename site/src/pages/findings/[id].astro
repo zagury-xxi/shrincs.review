@@ -20,14 +20,16 @@ import AutoReviewSection from "../../components/AutoReviewSection.astro";
 import FindingTerms from "../../components/FindingTerms.astro";
 import ReadingNote from "../../components/ReadingNote.astro";
 import { readingNotes } from "../../lib/reading-notes.ts";
-import { NOINDEX_STATES, askedByTask, designationFor, findings, graveyard, implementerEntriesFor, nodeIndex, personInfo, policy, reviewMatch, subjectsOfFinding, type FindingRow } from "../../lib/data.ts";
+import { NOINDEX_STATES, askedByTask, designationFor, findings, graveyardOf, implementerEntriesFor, nodeIndex, personInfo, policy, reviewMatch, subjectsOfFinding, type FindingRow } from "../../lib/data.ts";
+import { partitionShardedRoute, sampleFindingRows } from "../../lib/route-partition.ts";
 import { SUBJECTS, aboutSentence, isCore } from "../../lib/subject.ts";
 import { blobUrl, discussionSearchUrl, historyUrl } from "../../lib/config.ts";
 import { fitHeadings } from "../../lib/work.ts";
 // The finding schema accepts `assumptions` as a list of strings or a single string (checker/src/schema.ts).
 const assumptionList = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : typeof v === "string" && v.trim() !== "" ? [v] : []);
 
-export const getStaticPaths = (() => findings.map((f) => ({ params: { id: f.id }, props: { f } }))) satisfies GetStaticPaths;
+export const getStaticPaths = (() =>
+  partitionShardedRoute(findings, sampleFindingRows).map((f) => ({ params: { id: f.id }, props: { f } }))) satisfies GetStaticPaths;
 
 const { f } = Astro.props as { f: FindingRow };
 const noindex = NOINDEX_STATES.includes(f.state);
@@ -37,7 +39,7 @@ const fm = b?.finding.data;
 const question = fm?.task ? askedByTask.get(fm.task) ?? null : null;
 const o = f.outcome;
 const counted = new Map((o?.reviews ?? []).map((r) => [r.id, r]));
-const grave = graveyard.filter((g) => g.subject === f.id);
+const grave = graveyardOf(f.id);
 const pins = (fm?.pins ?? []) as PinRow[];
 const targetPins = (fm?.targets ?? []).flatMap((t) => ((nodeIndex.get(t)?.data.pins ?? []) as PinRow[]).map((p) => ({ ...p, via: t })));
 const allPins: PinRow[] = [...pins, ...targetPins];
@@ -94,7 +96,7 @@ const note = readingNotes.get(f.id);
       <section class="callout" aria-labelledby="intake-note" data-intake>
         <h2 id="intake-note">Open pull request, not yet reviewed</h2>
         <p>This claim passed the submission gate and is public at once, but nobody has reviewed it. Received
-          <Time iso={f.intake.received_at} /> in <a href={f.intake.pr_url} rel="ugc nofollow noopener">pull request #{f.intake.pr}</a>.
+          <Time iso={f.intake.received_at} /> in {typeof f.intake.pr_url === "string" && isHttps(f.intake.pr_url) ? <a href={f.intake.pr_url} rel="ugc nofollow noopener">pull request #{f.intake.pr}</a> : <span>pull request #{f.intake.pr}</span>}.
           This page is updated when the pull request is merged.</p>
         <SnapshotNote />
       </section>
@@ -276,7 +278,7 @@ const note = readingNotes.get(f.id);
       </ul>
     </section>
 
-    {b && <Links id={f.id} />}
+    <Links id={f.id} />
     <p class="note">Severity levels are defined in <code>{policy.severity.version}</code>; see <a href="/about/#governance">governance</a>.</p>
   </div>
 </Base>

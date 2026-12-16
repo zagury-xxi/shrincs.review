@@ -50,6 +50,8 @@ export interface OrchestratorDeps {
   now?: () => Date;
   nonce?: string;
   log?: (line: Record<string, unknown>) => void;
+  /** Structured warning events (lowercase dotted names), separate from the `log` pass lines. */
+  warn?: (msg: string, fields: Record<string, unknown>) => void;
 }
 
 export interface RunReport {
@@ -166,7 +168,7 @@ const passWorkflow = Effect.fnUntraced(function* (deps: OrchestratorDeps, event:
   const exec = new PolicyExecutor({ runId, policy, inputs, texts, prPause });
   const guard = new BudgetGuard(deps.ledger, config.limits, now, nonce);
   const shares = Object.fromEntries(Object.entries(policy.sub_passes).map(([k, v]) => [k, v.spend_share])) as Record<SubPass, number>;
-  const gw = new ModelGateway(guard, runId, policy.prices_usd_per_mtok, policy.model_calls.prompt_overhead_tokens, shares);
+  const gw = new ModelGateway(guard, runId, policy.prices_usd_per_mtok, policy.model_calls.prompt_overhead_tokens, shares, deps.warn);
   const knownIds = [...new Set([...goodIntake.map((i) => i.object_id), ...goodGraph.map((g) => g.object_id), ...tasks.map((t) => t.task)])];
   const vocab = labelVocabulary(policy, areas);
   let deferred = 0;
@@ -179,17 +181,22 @@ const passWorkflow = Effect.fnUntraced(function* (deps: OrchestratorDeps, event:
     if (items.length === 0) return [];
     const price = gw.priceFor(provider);
     if (!price) { dropped.push({ stage: "reader", type: "call", reason: "no-price" }); return []; }
-    const plannerWorst = plannerReserve(items.length);
+    // The planner only sees what this one reader call returns, so reserve for one batch, not the whole backlog.
+    const plannerWorst = plannerReserve(Math.min(items.length, policy.model_calls.max_items_per_reader_call));
     const batch: ReaderInput[] = [];
+    let overBudget = false;
     for (const it of items) {
       if (batch.length >= policy.model_calls.max_items_per_reader_call) break;
       const lines = lineCount(envelopeText(it.envelope) ?? "");
-      if (lines > policy.model_calls.max_lines_per_item) { deferred++; continue; }
+      // Oversize items stay out of the batch; the count below defers each skipped item once.
+      if (lines > policy.model_calls.max_lines_per_item) continue;
       const trial = buildReaderRequest([...batch, it], areas, knownIds, policy.model_calls.reader_max_tokens);
-      if (worstCaseMicros(trial, price, policy.model_calls.prompt_overhead_tokens) + plannerWorst > gw.remainingFor(subPass)) continue;
+      if (worstCaseMicros(trial, price, policy.model_calls.prompt_overhead_tokens) + plannerWorst > gw.remainingFor(subPass)) { overBudget = true; continue; }
       batch.push(it);
     }
     deferred += items.length - batch.length;
+    // Make a budget stall visible in the report instead of only a large deferred count.
+    if (batch.length === 0 && overBudget) dropped.push({ stage: "reader", type: "call", reason: "sub-pass-budget" });
     if (batch.length === 0) return [];
     const req = buildReaderRequest(batch, areas, knownIds, policy.model_calls.reader_max_tokens);
     const res = yield* mutation(() => gw.call(provider, subPass, "reader", req));
@@ -256,7 +263,10 @@ const passWorkflow = Effect.fnUntraced(function* (deps: OrchestratorDeps, event:
   }
 
   // ---- health reporter (REQ-815)
-  const usage = yield* portCall(() => guard.read(runId)).pipe(Effect.orElseSucceed(() => ({ run: 0, day: 0, month: 0 })));
+  // Only the wire report needs numeric zeros. Keep a failed read distinct from an empty ledger.
+  const usage = yield* portCall(() => guard.read(runId)).pipe(
+    Effect.match({ onFailure: () => null, onSuccess: (totals) => totals }),
+  );
   const report: RunReport = {
     id: runId,
     at: now().toISOString(),
@@ -271,12 +281,15 @@ const passWorkflow = Effect.fnUntraced(function* (deps: OrchestratorDeps, event:
     calls: gw.calls,
     budget: {
       run_ceiling_usd: microsToUsd(config.limits.runCeiling), daily_allowance_usd: microsToUsd(config.limits.dailyAllowance),
-      monthly_cap_usd: microsToUsd(config.limits.monthlyCap), month_committed_usd: microsToUsd(usage.month), day_committed_usd: microsToUsd(usage.day),
+      monthly_cap_usd: microsToUsd(config.limits.monthlyCap), month_committed_usd: microsToUsd(usage?.month ?? 0), day_committed_usd: microsToUsd(usage?.day ?? 0),
     },
   };
   const published = yield* Effect.isSuccess(mutation(() => taskApi.publishRunReport(report)));
   if (!published) log({ msg: "run report not published", run: runId });
-  log({ msg: "orchestrator pass", run: runId, dry_run: config.dryRun, actions: actions.length, dropped: report.dropped.length, spend_usd: report.spend_usd });
+  log({
+    msg: "orchestrator pass", run: runId, dry_run: config.dryRun, actions: actions.length, dropped: report.dropped.length, spend_usd: report.spend_usd,
+    ...(usage === null ? { budget_usage: "read_failed_reported_zero" } : {}),
+  });
   return { status: "completed", report };
 });
 

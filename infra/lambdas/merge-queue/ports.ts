@@ -29,11 +29,20 @@ export interface OpenPull extends PullSummary {
   queued: boolean;
   /** The last two removals from the merge queue, oldest first. */
   removed: QueueRemoval[];
+  /** Last update timestamp (ISO 8601), used to avoid racing newly opened PR webhooks in the missing-gate backstop. */
+  updated_at?: string;
   /**
    * Every check run named `gateCheckName` on the head commit, from any App. Undefined when the listing could not
    * read all of them (more than it pages, or the token may not read checks through GraphQL).
    */
   gateRuns?: { status: string; conclusion: string | null; completed_at?: string | null }[];
+  /** With `recordFiles` in the listing query: the PR's files when the listing holds all of them (at most 5), else undefined. */
+  files?: { filename: string; status: string }[];
+  /**
+   * Check runs named `ciMergeGroupCheck` on the head commit when `requireCiMergeGroup` is enabled. Undefined when the
+   * listing did not request or could not read them in full.
+   */
+  ciMergeGroupRuns?: { status: string; conclusion: string | null }[];
 }
 
 /** One removal from the merge queue: when, and GitHub's reason (`failed_checks`, `manual`, ...) when it gives one. */
@@ -67,21 +76,23 @@ export interface QueueGroup {
 
 export interface MergeQueueGithubPort {
   /** GraphQL `repository.pullRequests(states: OPEN, baseRefName:, orderBy: CREATED_AT ASC)`, one page per call. */
-  listOpenPulls(q: { base: string; gateCheckName: string; first: number; after?: string }): Promise<{ pulls: OpenPull[]; next?: string }>;
+  listOpenPulls(q: { base: string; gateCheckName: string; ciMergeGroupCheck?: string; first: number; after?: string; recordFiles?: boolean }): Promise<{ pulls: OpenPull[]; next?: string }>;
   /** GET /repos/{owner}/{repo}/commits/{sha}/pulls; candidates only, not proof of the current head. */
   listOpenPullNumbers(sha: string): Promise<number[]>;
   /** GET /repos/{owner}/{repo}/pulls/{pull_number} */
   getPull(number: number): Promise<PullDetail>;
   /** GET /repos/{owner}/{repo}/pulls/{pull_number}/files (adapter pages up to GitHub's 3000-file limit). */
-  listPullFiles(number: number): Promise<{ filename: string; previous_filename?: string }[]>;
+  listPullFiles(number: number): Promise<{ filename: string; previous_filename?: string; status?: string }[]>;
   /** GET /repos/{owner}/{repo}/commits/{ref}/check-runs, every check on the commit, or only `check_name` when given. */
   listCheckRunsForRef(ref: string, q: { check_name?: string }): Promise<CheckRun[]>;
   /** Current queue membership and the last two removals for this PR, in one GraphQL read. */
   getQueueHistory(pullRequestId: string): Promise<{ queued: boolean; removed: QueueRemoval[] } | null>;
   /** GraphQL `repository.mergeQueue(branch:).entries(first:)`, in queue order. Optional: without it there is no gate backstop. */
-  listQueueGroups?(q: { base: string; first: number; gateCheckName: string; gateAppSlug: string }): Promise<QueueGroup[]>;
+  listQueueGroups?(q: { base: string; first: number; gateCheckName: string; gateAppSlug: string }): Promise<QueueGroup[] & { totalCount?: number }>;
   /** GraphQL `enqueuePullRequest(input: {pullRequestId, expectedHeadOid})`. The repo's queue is squash-only. */
   enqueuePullRequest(input: { pullRequestId: string; expectedHeadOid: string }): Promise<"enqueued" | "unprocessable">;
+  /** PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge (squash) for AWS-managed direct record-PR merging. */
+  mergePullRequest?(input: { pullNumber: number; expectedHeadOid: string }): Promise<"merged" | "conflict" | "unprocessable">;
 }
 
 export interface MergeQueueConfig {
@@ -98,6 +109,28 @@ export interface MergeQueueConfig {
   ignoredChecks?: string[];
   /** Also keep a PR out while another check on its head is still running (ADR 5034). Off by default. */
   waitForChecks?: boolean;
+  /** Require a completed `ciMergeGroupCheck` check run (e.g. skipped `ci-merge-group`) on the PR head before enqueueing. Off by default. */
+  requireCiMergeGroup?: boolean;
+  /** Name of the merge-group CI check run required on `main` (default `ci-merge-group`). */
+  ciMergeGroupCheck?: string;
+  /** Removals since the latest green check at or above which re-enqueue stops (`queue-failed-checks` / `queue-retry-limit`). Default 2. */
+  maxQueueRemovals?: number;
+  /** Maximum GraphQL open-PR pages walked per scheduled scan. Default `MAX_SCAN_PAGES` (20). */
+  maxScanPages?: number;
+  /** Squash-merge eligible record-only PRs directly from AWS instead of routing them through GitHub's Merge Queue. */
+  directMergeRecords?: boolean;
+  /**
+   * Leave record-only PRs to the merge train (ADR 5098): neither enqueue nor merge them. Exclusive with
+   * `directMergeRecords` (two writers moving main for the same PRs); configFromEnv refuses both.
+   */
+  handOffRecordsToTrain?: boolean;
+  /** Milliseconds to pause between direct merges during scheduled scans to stay under GitHub secondary mutation limits. */
+  directMergePaceMs?: number;
+}
+
+export interface ScanCursorState {
+  cursor?: string;
+  cycle: number;
 }
 
 export interface MergeQueueDeps {
@@ -113,4 +146,14 @@ export interface MergeQueueDeps {
    * It must not throw for a group that is gone; hygiene decides from GitHub.
    */
   requestGroupGate?(group: QueueGroup): Promise<void>;
+  /** Ask `hygiene` to evaluate an open PR whose initial gate run is missing. */
+  requestPrGate?(pr: OpenPull): Promise<void>;
+  /** Warm-worker and optionally S3-persisted pagination cursor so bounded scheduled scans walk all open PRs across runs. */
+  scanCursor?: {
+    get(): string | undefined;
+    set(cursor: string | undefined): void;
+    cycle?: number;
+    load?(): Promise<ScanCursorState | undefined>;
+    save?(state: ScanCursorState): Promise<void>;
+  };
 }

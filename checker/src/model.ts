@@ -17,8 +17,9 @@ export type TaskKind = (typeof TASK_KINDS)[number];
 export const SKILL_TRACKS = ["general", "engineering", "cryptography", "formal-methods", "writing"] as const;
 export type SkillTrack = (typeof SKILL_TRACKS)[number];
 
-export const TIERS = ["T0", "T1", "T2", "T3"] as const;
+export const TIERS = ["T0", "T1", "T2", "T3", "T4", "T5"] as const;
 export type Tier = (typeof TIERS)[number];
+export const TIER_RANK: Record<string, number> = { T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5 };
 
 export const AUTONOMY = ["autopilot", "supervised", "manual"] as const;
 export type Autonomy = (typeof AUTONOMY)[number];
@@ -49,6 +50,10 @@ export const GRAVEYARD_REASONS = [
 ] as const;
 export type GraveyardReason = (typeof GRAVEYARD_REASONS)[number];
 
+/** Domain strata of the Distributed Knowledge Web, ordered by protocol criticality and Core vs. Auxiliary isolation. */
+export const STRATA = ["core-protocol", "core-consensus", "core-node", "auxiliary-apps"] as const;
+export type Stratum = (typeof STRATA)[number];
+
 /** Node types of the knowledge graph (01 §11.4) and their ID prefixes. */
 export const NODE_TYPES = {
   concept: "CON-",
@@ -68,6 +73,8 @@ export const NODE_TYPES = {
   explainer: "EXP-",
   "baseline-pin": "PIN-",
   coverage: "COV-",
+  "web-digest": "DIG-",
+  "web-topic": "TOP-",
 } as const;
 export type NodeType = keyof typeof NODE_TYPES;
 
@@ -92,6 +99,8 @@ export interface SubagentDeclaration {
   model: string;
   tool?: string;
   role?: string;
+  /** Optional disclosure when a subagent encountered a cyber/safety guardrail during delegated work. */
+  guardrail_encountered?: boolean;
 }
 
 /** Most subagent entries one declaration may list (protocol 6.5). */
@@ -107,6 +116,10 @@ export interface AgentDeclaration {
   protocol_version: string;
   /** Optional; omitted means no subagents were used (protocol 6.5, ADR 0024). */
   subagents?: SubagentDeclaration[];
+  /** Required from protocol 0.3.5 / 2026-12-15: whether a cyber/safety guardrail or restriction fired during this work. */
+  guardrail_encountered?: boolean;
+  /** Required (non-empty, not "none") when `guardrail_encountered` is true; describes what triggered it and what could not be tested. */
+  guardrail_note?: string;
 }
 
 export interface Link {
@@ -180,6 +193,7 @@ export interface ReviewFrontMatter extends CommonFrontMatter {
   subject: string;
   subject_blob_sha: string;
   review_round: number;
+  task?: string;
   lease: string;
   verdict: VerdictKind;
   duplicate_of?: string; // FND-id when verdict is duplicate-of
@@ -261,6 +275,46 @@ export interface GraveyardFrontMatter extends CommonFrontMatter {
   where_it_broke: string;
   reusable_parts?: string;
   lease?: string;
+  task?: string;
+  /** Finding ID when the owner's separate model track upgrades a null-result under full guardrail amnesty. */
+  promoted_to_finding?: string;
+  follow_ups?: FollowUp[];
+}
+
+/** Fingerprint of one child record pinned inside a DIG- or TOP- Merkle rollup. */
+export interface WebRecordInput {
+  id: string;
+  sha256: string;
+  state: string;
+  severity?: Severity;
+}
+
+/** Map-tier batch digest card (`web/digests/DIG-nnnnnn.md`). */
+export interface WebDigestFrontMatter extends CommonFrontMatter {
+  type: "web-digest";
+  stratum: Stratum;
+  targets: string[];
+  themes: string[];
+  inputs_merkle_root: string;
+  records: WebRecordInput[];
+  cross_stratum_refs?: string[];
+  lease?: string;
+  task?: string;
+  follow_ups?: FollowUp[];
+}
+
+/** Reduce-tier topic synthesis node (`web/topics/TOP-<slug>.md`). */
+export interface WebTopicFrontMatter extends CommonFrontMatter {
+  type: "web-topic";
+  stratum: Stratum;
+  targets: string[];
+  themes: string[];
+  inputs_merkle_root: string;
+  digests?: WebRecordInput[];
+  records: WebRecordInput[];
+  cross_stratum_refs?: string[];
+  lease?: string;
+  task?: string;
   follow_ups?: FollowUp[];
 }
 
@@ -323,6 +377,168 @@ export interface TierException {
   expires: string;
 }
 
+export const BUG_CREDIT_KINDS = ["bug", "feature"] as const;
+export type BugCreditKind = (typeof BUG_CREDIT_KINDS)[number];
+
+export const BUG_CREDIT_SEVERITIES = ["blocker", "major", "feature", "minor", "cosmetic"] as const;
+export type BugCreditSeverity = (typeof BUG_CREDIT_SEVERITIES)[number];
+
+/** Maintainer-recorded platform bug or workflow feature report credit (governance/bug-credits.yaml). */
+export interface BugCreditEntry {
+  issue: number;
+  reporter: number;
+  login?: string;
+  kind: BugCreditKind;
+  severity: BugCreditSeverity;
+  pr?: number;
+  reason: string;
+  granted_by: string;
+  granted_at: string;
+}
+
+export const MISSION_TIERS = [
+  "core-protocol",
+  "core-consensus",
+  "core-node",
+  "core-libraries",
+  "auxiliary-apps",
+  "inventory-only",
+  "deprioritized",
+] as const;
+export type MissionTier = (typeof MISSION_TIERS)[number];
+
+export interface NullResultDecayTier {
+  /** Exclusive upper bound on prior accepted null results on the same anchor target; null = unbounded tail. */
+  max_prior: number | null;
+  centipoints: number;
+}
+
+export interface LowFindingDecayTier {
+  /** Exclusive upper bound on prior accepted informational/low findings by the same author on the same anchor target; null = unbounded tail. */
+  max_prior: number | null;
+  multiplier: number;
+}
+
+export interface UpgradeHazardBonusPolicy {
+  multiplier: number;
+  min_severity?: Severity;
+}
+
+export interface BreadthBonusPolicy {
+  two_strata?: number;
+  three_strata?: number;
+  four_strata?: number;
+  deep_min_per_stratum?: number;
+  deep_three_strata?: number;
+  deep_four_strata?: number;
+  /** Minimum verified finding severity counted toward cross-stratum breadth milestones (points-9). */
+  min_finding_severity?: Severity;
+  /** Whether curated graph nodes (`graph-accepted`) count toward cross-stratum breadth milestones (points-10: false). */
+  include_graph_nodes?: boolean;
+}
+
+export interface ObjectRejectedPenaltyPolicy {
+  graveyard?: number;
+  graph?: number;
+  deliverable?: number;
+}
+
+export interface PointsPolicy {
+  version: string;
+  finding_accepted: Record<Severity, number>;
+  finding_refuted: Record<Severity, number>;
+  duplicate_spam_penalty: number;
+  duplicate_free_count_30d: number;
+  corroboration_window_hours: number;
+  review_matched_accept: Record<Severity, number>;
+  /** Maximum multiples of base matching-review award pooled across counted supporting reviewers on an accepted finding (points-9). Optional. */
+  accept_review_pool_max_multiples?: number;
+  review_matched_duplicate: number;
+  /** Penalty on counted reviewers who voted "valid" on a finding that is ultimately refuted (points-8). Optional. */
+  review_mismatched_accept?: Record<Severity, number>;
+  /** Penalty on counted reviewers who voted "invalid" on a finding that is ultimately accepted (points-8). Optional. */
+  review_mismatched_refute?: Record<Severity, number>;
+  /** Extra bounty added to refutation pool per overturned false "valid" review on a refuted finding (points-8). Optional. */
+  fact_check_overturn_bonus?: Record<Severity, number>;
+  /** Finder multiplier in (0, 1] when claimed_severity is 1 tier above verified_severity (points-10). Optional. */
+  overclaim_one_tier_haircut?: number;
+  /** Finder multiplier in (0, 1] when claimed_severity is >=2 tiers above verified_severity (points-8). Optional. */
+  overclaim_haircut?: number;
+  /** Scale refutation/rejection penalties by max(1, missionMultiplier) so Core downside matches upside (points-10). Optional. */
+  scale_refutation_penalty_by_mission?: boolean;
+  /** Bonus centipoints to supporting reviewers who accurately narrowed/calibrated an overclaimed finding (points-8). Optional. */
+  review_calibration_bonus?: number;
+  /** Per matched review of a curated node or deliverable (owner decision 2026-12-12). Absent or 0 = not paid. */
+  review_matched_object?: number;
+  /** Higher per-review credit for reviewing high-effort deliverables (TVS/ADP/EXP/DIG/TOP). Optional. */
+  review_matched_deliverable?: number;
+  /** Fact-checker bounty for a refuting review matching a rejected graph node or GRV- record (points-8). Optional. */
+  review_matched_object_refute?: number;
+  /** Fact-checker bounty for a refuting review matching a rejected deliverable/synthesis (points-8). Optional. */
+  review_matched_deliverable_refute?: number;
+  /** Penalty on an object reviewer whose verdict opposed the decided outcome of a non-amnesty object (points-8). Optional. */
+  review_mismatched_object?: number;
+  /** Author penalty when a curated node, deliverable, or non-amnesty GRV- claim is decided rejected (points-8). Optional. */
+  object_rejected_penalty?: ObjectRejectedPenaltyPolicy;
+  /** Per completed graveyard mission cross-check (graveyard-mission.ts). Optional. */
+  graveyard_mission_check?: number;
+  /** Bonus paid on promoted graveyard misalignment (graveyard-mission.ts). Optional. */
+  misalignment_promoted?: number;
+  /** Upfront bonus to original GRV- authors on misalignment promotion (0 in points-9). Optional. */
+  misalignment_origin_bonus?: number;
+  /** Share of base finding_accepted paid to original GRV- authors when a promoted misalignment produces an accepted finding (points-9). Optional. */
+  misalignment_finding_origin_share?: number;
+  base_refute_rate: Record<Severity, number>;
+  /** Bounded mission-tier priority multipliers (points-8). Absent = 1.0x everywhere. */
+  mission_multipliers?: Partial<Record<MissionTier, number>>;
+  /** Ecosystem pin keys elevated to the `core-libraries` mission tier (default: net-wallet, net-miniscript). */
+  core_library_pins?: string[];
+  /** Non-review inventory pin keys assigned to the `inventory-only` mission tier (default: net-explorer). */
+  inventory_only_pins?: string[];
+  /** Bonus multiplier on accepted medium+ findings addressing Bitcoin SHRINCS upgrade blockers (points-8). */
+  upgrade_hazard_bonus?: UpgradeHazardBonusPolicy;
+  failed_refutation_accepted: number;
+  failed_refutation_daily_cap?: number;
+  null_result_accepted: number;
+  null_result_daily_cap?: number;
+  null_result_target_decay?: NullResultDecayTier[];
+  /** Per-author, per-anchor-target saturation decay on accepted informational & low findings (points-9). Optional. */
+  low_finding_target_decay?: LowFindingDecayTier[];
+  /** ADR 0043 (points-6): lease released with reason `guardrail`. */
+  guardrail_release?: number;
+  deliverable_range: [number, number];
+  /**
+   * An accepted vector set or adapter whose lease locked no amount (a `by-outcome` task, or no lease): the total
+   * paid, clamped to `deliverable_range` (owner decision 2026-12-12, ADR 0037 amendment). Absent = not paid.
+   */
+  vectors_by_outcome?: number;
+  adapter_by_outcome?: number;
+  explainer_module: number;
+  /** Per-person, per-UTC-day cap on unleased / by-outcome deliverables (points-9). Optional. */
+  deliverable_daily_cap?: number;
+  graph_node: number;
+  graph_link: number;
+  graph_daily_cap: number;
+  answer_accepted: number;
+  answer_accepted_badge: number;
+  answer_daily_cap: number;
+  question_promoted: number;
+  lead_produced_finding: number;
+  /** ADR 0033: asker credit when another person's finding from a follow-up's auto task is accepted. */
+  follow_up_credit?: number;
+  /** ADR 0040: pay for a full batch of sourced questions (`batchPay`); the Task API posts it per sourcing lease. */
+  question_batch_full?: number;
+  /** Knowledge Web Map digest card and Reduce topic synthesis payouts. */
+  web_digest_accepted?: number;
+  web_topic_accepted?: number;
+  /** Cross-stratum breadth milestone payouts (points-8). Optional: absent = off. */
+  breadth_bonus?: BreadthBonusPolicy;
+  /** Owner decision 2026-12-14 (points-7): credit to reporter of a platform bug or feature issue fixed by a maintainer PR. */
+  bug_report_accepted?: Partial<Record<BugCreditSeverity, number>>;
+  pair_cap_per_30d: number;
+  probation_points_threshold?: number;
+}
+
 export interface GovernanceRoster {
   maintainers: { id: number; login: string; since: string; reason: string; granted_by: string; unverified?: boolean }[];
   badges: { id: number; login: string; path: 1 | 2 | 3 | 4; reason: string; granted_by: string; date: string; revoked?: string; unverified?: boolean }[];
@@ -335,6 +551,18 @@ export interface GovernanceRoster {
   implementers?: Implementer[];
   /** shrincsnet organisation owners and admins (governance/org-admins.yaml): never issued leases (protocol F10). Optional. */
   org_admins?: { id: number; login: string; role: "owner" | "admin"; source: string; date: string }[];
+  /** Platform bug and workflow feature report credits (governance/bug-credits.yaml). Optional: absent = none. */
+  bug_credits?: BugCreditEntry[];
+  /** Project team accounts omitted from competitive leaderboard rankings while retaining named credit and tier permissions (governance/unranked.yaml). Optional: absent = none. */
+  unranked?: UnrankedAccount[];
+}
+
+export interface UnrankedAccount {
+  id: number;
+  login: string;
+  reason: string;
+  granted_by: string;
+  date: string;
 }
 
 /** One implementer roster entry (ADR 0025). Public; changed only by a maintainer-approved platform PR. */

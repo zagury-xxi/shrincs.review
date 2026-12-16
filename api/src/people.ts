@@ -1,12 +1,16 @@
 // People, tiers (01 §2.3, policy/tiers.yaml), probation, limits, conflicts and badges.
+import { Effect } from "effect";
+import { SqlClient, SqlError } from "effect/sql";
 import { REVERSAL_EVENT, activeException, activeImplementers, type SnapshotThroughput, type Tier, type TierException } from "@shrincs/checker";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
-import { all, get, run, tx } from "./db.ts";
+import { tx } from "./db.ts";
 import type { Viewer } from "./github.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { ApiError, DAY, GUARDRAIL_REASON, TIER_RANK, iso, parseJson, utcDay } from "./util.ts";
 import { getControl } from "./controls.ts";
-import { throughputOf, type PersonThroughput } from "./throughput.ts";
+import { isSchnitzel, throughputOf, type PersonThroughput } from "./throughput.ts";
 
 export type TierSource = "computed" | "exception" | "maintainer";
 
@@ -32,13 +36,22 @@ export interface Capability {
 }
 
 export const ACCEPTED_EVENTS = new Set([
-  "finding-accepted", "review-matched", "refutation-correct", "failed-refutation-accepted", "null-result-accepted",
+  "finding-accepted", "review-matched", "refutation-correct", "failed-refutation-accepted",
   "proof-accepted", "proof-recheck-accepted", "vectors-accepted", "adapter-accepted", "model-accepted",
   "explainer-approved", "graph-accepted", "answer-accepted",
 ]);
 
 export function personRow(ctx: Ctx, id: number): PersonRow | undefined {
-  return get<PersonRow>(ctx.db, "SELECT * FROM people WHERE id = ?", id);
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<PersonRow>`SELECT * FROM people WHERE id = ${id}`;
+      return rows[0];
+    }).pipe(
+      Effect.mapError((error) => (SqlError.isSqlError(error) && error.reason.cause instanceof Error ? error.reason.cause : error)),
+    ),
+  );
 }
 
 export function requirePerson(ctx: Ctx, id: number): PersonRow {
@@ -64,7 +77,14 @@ export function isConflicted(ctx: Ctx, p: PersonRow): boolean {
 /** Implementers (roster or accepted reservation) are conflicted on every SHRINCS finding (ADR 0025). */
 export function isImplementerId(ctx: Ctx, id: number): boolean {
   if (activeImplementers(ctx.governance, ctx.now()).some((e) => e.id === id)) return true;
-  return !!get<{ person: number }>(ctx.db, "SELECT person FROM implementer_accepted WHERE person = ?", id);
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ person: number }>`SELECT person FROM implementer_accepted WHERE person = ${id}`;
+      return rows.length > 0;
+    }),
+  );
 }
 
 /** The tier input each entry-bar requirement is measured by. */
@@ -134,25 +154,57 @@ function reevaluateEntry(ctx: Ctx, p: PersonRow, entry: Record<string, unknown>,
   return meets === (entry.entry_bar_met === true) ? entry : { ...entry, account_age_days: age, entry_bar_met: meets };
 }
 
-/** Project-record inputs for T2/T3 (01 §2.3). */
-export function projectInputs(ctx: Ctx, id: number, now: Date): Record<string, number | boolean> {
-  const since30 = iso(new Date(now.getTime() - 30 * DAY));
-  const entries = all<{ seq: number; event: string; subject: string; centipoints: number; at: string; reverses: number | null }>(
-    ctx.db, "SELECT seq, event, subject, centipoints, at, reverses FROM ledger WHERE person = ? ORDER BY seq", id,
-  );
+export interface LedgerInputRow {
+  seq: number;
+  event: string;
+  subject: string;
+  centipoints: number;
+  at: string;
+  reverses: number | null;
+}
+
+export interface ReviewInputRow {
+  matched: number | null;
+  at: string;
+  violation: number;
+}
+
+function computeProjectInputs(entries: readonly LedgerInputRow[], reviews: readonly ReviewInputRow[], since30: string): Record<string, number | boolean> {
   const reversed = new Set(entries.filter((e) => e.reverses !== null).map((e) => e.reverses));
   const accepted = entries.filter((e) => ACCEPTED_EVENTS.has(e.event) && e.centipoints > 0 && !reversed.has(e.seq));
   const acceptedDays = new Set(accepted.map((e) => utcDay(e.at))).size;
-  // Only a `reversal` counts: a decided outcome changed and the credit no longer stands. A `reconcile-adjust` (an
-  // amount the reconcile changed) never counts, and neither does a `reversal` whose credit was posted again later
-  // and stands now (rows written before `reconcile-adjust` existed). ADR 4004 amendment of 2026-12-12.
+  // Only a `reversal` of a positive credit counts: a decided outcome changed and the credit no longer stands. A
+  // `reconcile-adjust` (an amount the reconcile changed, including to 0 under a daily cap) never counts, a positive
+  // `reversal` refunding an overturned penalty (e.g. reversing `review-mismatched`, issue #37226) never counts, and
+  // neither does a `reversal` whose credit was posted again later and was not revoked by a subsequent `reversal` (rows
+  // written before `reconcile-adjust` existed or from stale-boot settlements, issue #36323). ADR 4004 amendment of 2026-12-12.
   const bySeq = new Map(entries.map((e) => [e.seq, e]));
+  const latestCreditSeq = new Map<string, number>();
+  const latestReversalSeq = new Map<string, number>();
+  for (const e of entries) {
+    if (e.event === REVERSAL_EVENT) {
+      const orig = e.reverses !== null ? bySeq.get(e.reverses) : undefined;
+      if (orig && orig.centipoints > 0) {
+        const k = `${orig.event}\0${orig.subject}`;
+        latestReversalSeq.set(k, Math.max(latestReversalSeq.get(k) ?? -1, e.seq));
+      }
+    } else if (e.centipoints > 0 && e.reverses === null) {
+      const k = `${e.event}\0${e.subject}`;
+      latestCreditSeq.set(k, Math.max(latestCreditSeq.get(k) ?? -1, e.seq));
+    }
+  }
   const restored = (r: { seq: number; reverses: number | null }) => {
     const orig = r.reverses !== null ? bySeq.get(r.reverses) : undefined;
-    return orig !== undefined && entries.some((e) => e.seq > r.seq && e.event === orig.event && e.subject === orig.subject && e.centipoints > 0 && !reversed.has(e.seq));
+    if (!orig) return false;
+    const k = `${orig.event}\0${orig.subject}`;
+    const credit = latestCreditSeq.get(k) ?? -1;
+    return credit > r.seq && credit > (latestReversalSeq.get(k) ?? -1);
   };
-  const recentReversal = entries.some((e) => e.event === REVERSAL_EVENT && e.at >= since30 && !restored(e));
-  const reviews = all<{ matched: number | null; at: string; violation: number }>(ctx.db, "SELECT matched, at, violation FROM review_history WHERE reviewer = ?", id);
+  const isCreditReversal = (e: LedgerInputRow) => {
+    const orig = e.reverses !== null ? bySeq.get(e.reverses) : undefined;
+    return orig ? orig.centipoints > 0 : e.centipoints < 0;
+  };
+  const recentReversal = entries.some((e) => e.event === REVERSAL_EVENT && e.at >= since30 && isCreditReversal(e) && !restored(e));
   const decided = reviews.filter((r) => r.matched !== null);
   const matched = decided.filter((r) => r.matched === 1);
   const points = entries.reduce((s, e) => s + e.centipoints, 0);
@@ -172,12 +224,69 @@ export function projectInputs(ctx: Ctx, id: number, now: Date): Record<string, n
   };
 }
 
+/** Project-record inputs for T2/T3 (01 §2.3). */
+export function projectInputs(ctx: Ctx, id: number, now: Date): Record<string, number | boolean> {
+  const since30 = iso(new Date(now.getTime() - 30 * DAY));
+  const { entries, reviews } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const entries = yield* sql<LedgerInputRow>`SELECT seq, event, subject, centipoints, at, reverses FROM ledger WHERE person = ${id} ORDER BY seq`;
+      const reviews = yield* sql<ReviewInputRow>`SELECT matched, at, violation FROM review_history WHERE reviewer = ${id}`;
+      return { entries, reviews };
+    }),
+  );
+  return computeProjectInputs(entries, reviews, since30);
+}
+
 interface TierSpec { accepted_outputs?: number; distinct_days?: number; matched_reviews?: number; match_rate?: number }
+interface HighTierPromotionSpec {
+  matched_reviews?: number;
+  alt_matched_reviews?: number;
+  alt_accepted_outputs?: number;
+  distinct_days?: number;
+  match_rate?: number;
+  finding_precision_min_decided?: number;
+  finding_precision?: number;
+  max_refuted_below_min?: number;
+  min_centipoints?: number;
+}
+
+function qualifiesHighTier(inputs: Record<string, number | boolean>, spec: HighTierPromotionSpec | undefined): boolean {
+  if (!spec) return false;
+  if (Number(inputs.independence_violations) !== 0) return false;
+  const matchedReviews = Number(inputs.matched_reviews);
+  const acceptedOutputs = Number(inputs.accepted_outputs);
+  const primaryVol = typeof spec.matched_reviews === "number" && matchedReviews >= spec.matched_reviews;
+  const altVol =
+    typeof spec.alt_matched_reviews === "number" &&
+    typeof spec.alt_accepted_outputs === "number" &&
+    matchedReviews >= spec.alt_matched_reviews &&
+    acceptedOutputs >= spec.alt_accepted_outputs;
+  if (!primaryVol && !altVol) return false;
+  const activeDays = Math.max(Number(inputs.matched_distinct_days), Number(inputs.accepted_distinct_days));
+  if (activeDays < (spec.distinct_days ?? 1)) return false;
+  if (Number(inputs.match_rate) < (spec.match_rate ?? 0.85)) return false;
+  if (typeof spec.min_centipoints === "number" && Number(inputs.centipoints) < spec.min_centipoints) return false;
+  const findingsAccepted = Number(inputs.findings_accepted);
+  const findingsRefuted = Number(inputs.findings_refuted);
+  const decidedFindings = findingsAccepted + findingsRefuted;
+  const minDecided = spec.finding_precision_min_decided ?? 5;
+  if (decidedFindings >= minDecided) {
+    if (findingsAccepted / decidedFindings < (spec.finding_precision ?? 0.75)) return false;
+  } else if (typeof spec.max_refuted_below_min === "number" && findingsRefuted > spec.max_refuted_below_min) {
+    return false;
+  }
+  return true;
+}
 
 export function computeTier(ctx: Ctx, entryMet: boolean, inputs: Record<string, number | boolean>): Tier {
   if (!entryMet) return "T0";
   const t2 = ctx.policy.tiers.tiers.T2 as unknown as TierSpec;
   const t3 = ctx.policy.tiers.tiers.T3 as unknown as TierSpec;
+  const promo = ((ctx.policy.tiers as { promotion?: Record<string, HighTierPromotionSpec> }).promotion ?? {});
+  if (qualifiesHighTier(inputs, promo.T5)) return "T5";
+  if (qualifiesHighTier(inputs, promo.T4)) return "T4";
   const isT2 = Number(inputs.accepted_outputs) >= (t2.accepted_outputs ?? 10) && Number(inputs.accepted_distinct_days) >= (t2.distinct_days ?? 3) && !inputs.reversal_last_30d;
   // Owner decision 2026-12-12 (ADR 0032 amendment): T3 rests on the review record alone. It no longer needs T2,
   // which a person who only reviews can never reach (reviews of objects are not accepted outputs).
@@ -197,6 +306,56 @@ export function tierException(ctx: Ctx, id: number): TierException | undefined {
 /** Entry-bar keys stored in tier_inputs by entryBar(), as written there. */
 const ENTRY_KEYS = new Set(["account_age_days", "contributions", "distinct_months", "window_days", "entry_bar_met"]);
 
+interface ComputedTierRefresh {
+  prior: string;
+  tier: Tier;
+  inputs: Record<string, unknown>;
+  nextInputs: string;
+  needsWrite: boolean;
+  exceptionAudit: Parameters<typeof appendAudit>[1] | null;
+}
+
+function computeTierRefresh(
+  ctx: Ctx,
+  p: PersonRow,
+  now: Date,
+  nowIso: string,
+  proj: Record<string, number | boolean>,
+  entryInputs: Record<string, number | string | boolean> | undefined,
+  requestId: string,
+  skipUnchangedWrite: boolean,
+): ComputedTierRefresh {
+  const stored = parseJson<Record<string, unknown>>(p.tier_inputs, {});
+  const entry = entryInputs ?? reevaluateEntry(ctx, p, Object.fromEntries(Object.entries(stored).filter(([k]) => ENTRY_KEYS.has(k))), now);
+  const computed = computeTier(ctx, entry.entry_bar_met === true, proj);
+  const ex = tierException(ctx, p.id);
+  // An eligibility exception (T1+) acts as a floor so contributors who earn T2-T5 are never capped at their initial exception tier; T0 still explicitly demotes.
+  const tier: Tier = !ex
+    ? computed
+    : ex.tier === "T0"
+      ? "T0"
+      : (TIER_RANK[computed] ?? 0) > (TIER_RANK[ex.tier] ?? 0)
+        ? computed
+        : ex.tier;
+  const exception = ex ? { tier: ex.tier, issue: ex.issue, expires: ex.expires, granted_by: ex.granted_by } : false;
+  const inputs = { ...entry, ...proj, computed_tier: computed, exception };
+  const nextInputs = JSON.stringify(inputs);
+  const needsWrite = !skipUnchangedWrite || p.tier !== tier || p.tier_inputs !== nextInputs || p.tier_checked_at === null;
+  const before = stored.exception && typeof stored.exception === "object" ? (stored.exception as { tier: string; issue: number; expires: string }) : null;
+  const key = (e: { tier: string; issue: number; expires: string } | null) => (e ? `${e.tier}|${e.issue}|${e.expires}` : "");
+  let exceptionAudit: Parameters<typeof appendAudit>[1] | null = null;
+  if (key(before) !== key(ex ?? null)) {
+    const op = !before ? "applied" : !ex ? "expired" : "changed";
+    exceptionAudit = {
+      at: nowIso, actor: "system:tiers", op: `person.tier-exception.${op}`, object: `u${p.id}`,
+      prior_state: before ? before.tier : null, new_state: ex ? ex.tier : computed,
+      reason: ex ? `exception issue #${ex.issue}, expires ${ex.expires}` : `exception issue #${before?.issue} expired ${before?.expires}; computed tier applies`,
+      request_id: requestId, data: { exception: ex ?? null, prior_exception: before, computed_tier: computed },
+    };
+  }
+  return { prior: p.tier, tier, inputs, nextInputs, needsWrite, exceptionAudit };
+}
+
 /**
  * Recompute and store the tier; returns [old, new]. The caller writes the person.tier audit entry; this function
  * writes the person.tier-exception entries (applied / expired / changed) itself, inside the caller's transaction.
@@ -204,27 +363,86 @@ const ENTRY_KEYS = new Set(["account_age_days", "contributions", "distinct_month
 export function refreshTier(ctx: Ctx, id: number, entryInputs?: Record<string, number | string | boolean>, requestId = "system"): { prior: string; tier: Tier; inputs: Record<string, unknown> } {
   const p = requirePerson(ctx, id);
   const now = ctx.now();
-  const stored = parseJson<Record<string, unknown>>(p.tier_inputs, {});
-  const entry = entryInputs ?? reevaluateEntry(ctx, p, Object.fromEntries(Object.entries(stored).filter(([k]) => ENTRY_KEYS.has(k))), now);
-  const proj = projectInputs(ctx, id, now);
-  const computed = computeTier(ctx, entry.entry_bar_met === true, proj);
-  const ex = tierException(ctx, id);
-  const tier = ex ? ex.tier : computed;
-  const exception = ex ? { tier: ex.tier, issue: ex.issue, expires: ex.expires, granted_by: ex.granted_by } : false;
-  const inputs = { ...entry, ...proj, computed_tier: computed, exception };
-  run(ctx.db, "UPDATE people SET tier = ?, tier_inputs = ?, tier_checked_at = ?, updated_at = ? WHERE id = ?", tier, JSON.stringify(inputs), iso(now), iso(now), id);
-  const before = stored.exception && typeof stored.exception === "object" ? (stored.exception as { tier: string; issue: number; expires: string }) : null;
-  const key = (e: { tier: string; issue: number; expires: string } | null) => (e ? `${e.tier}|${e.issue}|${e.expires}` : "");
-  if (key(before) !== key(ex ?? null)) {
-    const op = !before ? "applied" : !ex ? "expired" : "changed";
-    appendAudit(ctx.db, {
-      at: iso(now), actor: "system:tiers", op: `person.tier-exception.${op}`, object: `u${id}`,
-      prior_state: before ? before.tier : null, new_state: ex ? ex.tier : computed,
-      reason: ex ? `exception issue #${ex.issue}, expires ${ex.expires}` : `exception issue #${before?.issue} expired ${before?.expires}; computed tier applies`,
-      request_id: requestId, data: { exception: ex ?? null, prior_exception: before, computed_tier: computed },
+  const nowIso = iso(now);
+  const r = computeTierRefresh(ctx, p, now, nowIso, projectInputs(ctx, id, now), entryInputs, requestId, false);
+  if (r.needsWrite) {
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE people SET tier = ${r.tier}, tier_inputs = ${r.nextInputs}, tier_checked_at = ${nowIso}, updated_at = ${nowIso} WHERE id = ${p.id}`;
+      }),
+    );
+  }
+  if (r.exceptionAudit) appendAudit(ctx.db, r.exceptionAudit);
+  return { prior: r.prior, tier: r.tier, inputs: r.inputs };
+}
+
+const EMPTY_LEDGER: readonly LedgerInputRow[] = [];
+const EMPTY_REVIEWS: readonly ReviewInputRow[] = [];
+
+/**
+ * Re-check every person's tier after an import or designation change (ADR 0032), preloading people, ledger rows, and
+ * review history in 3 bulk queries and skipping redundant row rewrites when neither `tier` nor `tier_inputs` changed.
+ */
+export function refreshAllTiers(ctx: Ctx, requestId: string): number {
+  const { people, ledgerRows, reviewRows } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const people = yield* sql<PersonRow>`SELECT * FROM people ORDER BY id`;
+      if (people.length === 0) return { people, ledgerRows: [], reviewRows: [] };
+      const ledgerRows = yield* sql<LedgerInputRow & { person: number }>`SELECT person, seq, event, subject, centipoints, at, reverses FROM ledger ORDER BY person, seq`;
+      const reviewRows = yield* sql<ReviewInputRow & { reviewer: number }>`SELECT reviewer, matched, at, violation FROM review_history`;
+      return { people, ledgerRows, reviewRows };
+    }),
+  );
+  if (people.length === 0) return 0;
+  const ledgerByPerson = new Map<number, LedgerInputRow[]>();
+  for (const e of ledgerRows) {
+    const arr = ledgerByPerson.get(e.person);
+    if (arr) arr.push(e);
+    else ledgerByPerson.set(e.person, [e]);
+  }
+  const reviewsByPerson = new Map<number, ReviewInputRow[]>();
+  for (const r of reviewRows) {
+    const arr = reviewsByPerson.get(r.reviewer);
+    if (arr) arr.push(r);
+    else reviewsByPerson.set(r.reviewer, [r]);
+  }
+  const now = ctx.now();
+  const nowIso = iso(now);
+  const since30 = iso(new Date(now.getTime() - 30 * DAY));
+  const updates: { id: number; tier: Tier; nextInputs: string }[] = [];
+  const audits: Parameters<typeof appendAudit>[1][] = [];
+  let changed = 0;
+  for (const p of people) {
+    const proj = computeProjectInputs(ledgerByPerson.get(p.id) ?? EMPTY_LEDGER, reviewsByPerson.get(p.id) ?? EMPTY_REVIEWS, since30);
+    const t = computeTierRefresh(ctx, p, now, nowIso, proj, undefined, requestId, true);
+    if (t.needsWrite) updates.push({ id: p.id, tier: t.tier, nextInputs: t.nextInputs });
+    if (t.exceptionAudit) audits.push(t.exceptionAudit);
+    if (t.prior !== t.tier) {
+      changed++;
+      audits.push({ at: nowIso, actor: "system:tier", op: "person.tier", object: `u${p.id}`, prior_state: t.prior, new_state: t.tier, reason: "import", request_id: requestId, data: { inputs: t.inputs } });
+    }
+  }
+  if (updates.length > 0 || audits.length > 0) {
+    tx(ctx.db, () => {
+      if (updates.length > 0) {
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            for (const u of updates) {
+              yield* sql`UPDATE people SET tier = ${u.tier}, tier_inputs = ${u.nextInputs}, tier_checked_at = ${nowIso}, updated_at = ${nowIso} WHERE id = ${u.id}`;
+            }
+          }),
+        );
+      }
+      for (const a of audits) appendAudit(ctx.db, a);
     });
   }
-  return { prior: p.tier, tier, inputs };
+  return changed;
 }
 
 /**
@@ -249,7 +467,8 @@ export function syncException(ctx: Ctx, p: PersonRow, requestId: string): Person
 /** Where the effective tier comes from (ADR 0019). */
 export function tierSource(ctx: Ctx, p: PersonRow): TierSource {
   if (isMaintainer(ctx, p.id) || (isBadge(ctx, p.id) && effectiveTier(ctx, p) !== p.tier)) return "maintainer";
-  if (tierException(ctx, p.id)) return "exception";
+  const ex = tierException(ctx, p.id);
+  if (ex && p.tier === ex.tier) return "exception";
   return "computed";
 }
 
@@ -276,8 +495,9 @@ export function effectiveTier(ctx: Ctx, p: PersonRow): Tier {
 
 export function limitsKey(ctx: Ctx, p: PersonRow): string {
   if (isMaintainer(ctx, p.id)) return "M";
-  if (isBadge(ctx, p.id)) return "E";
-  return effectiveTier(ctx, p);
+  const eff = effectiveTier(ctx, p);
+  if (isBadge(ctx, p.id) && (TIER_RANK[eff] ?? 0) <= 3) return "E";
+  return eff;
 }
 
 /** Probation guard (01 §2.3): finding-producing leases pause for 7 days or until 4 matched reviews. */
@@ -293,15 +513,38 @@ export function probation(ctx: Ctx, p: PersonRow): { on: boolean; until: string 
   let started = p.probation_started;
   if (started) {
     const until = new Date(new Date(started).getTime() + pol.pause_days * DAY);
-    const matchedSince = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM review_history WHERE reviewer = ? AND matched = 1 AND at >= ?", p.id, started)?.n ?? 0;
-    if (now < until && matchedSince < pol.or_matched_reviews) return { on: true, until: iso(until) };
+    const untilIso = iso(until);
+    const startedAt = started;
+    const matchedSince = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM review_history WHERE reviewer = ${p.id} AND matched = 1 AND at >= ${startedAt}`;
+        return rows[0]?.n ?? 0;
+      }),
+    );
+    if (now < until && matchedSince < pol.or_matched_reviews) return { on: true, until: untilIso };
     // Period over: a new trigger needs a new refutation after the period ended.
-    const newer = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM ledger WHERE person = ? AND event = 'finding-refuted' AND at > ?", p.id, iso(until))?.n ?? 0;
+    const newer = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM ledger WHERE person = ${p.id} AND event = 'finding-refuted' AND at > ${untilIso}`;
+        return rows[0]?.n ?? 0;
+      }),
+    );
     if (!(condition && newer > 0)) return { on: false, until: null };
     started = null;
   }
   if (condition && !started) {
-    run(ctx.db, "UPDATE people SET probation_started = ? WHERE id = ?", iso(now), p.id);
+    const startedIso = iso(now);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE people SET probation_started = ${startedIso} WHERE id = ${p.id}`;
+      }),
+    );
     return { on: true, until: iso(new Date(now.getTime() + pol.pause_days * DAY)) };
   }
   return { on: false, until: null };
@@ -309,6 +552,7 @@ export function probation(ctx: Ctx, p: PersonRow): { on: boolean; until: string 
 
 export interface Limits {
   leases: number;
+  max_picked_leases: number;
   open_prs: number;
   submissions_per_day: number | null;
   lease_penalty: boolean;
@@ -316,43 +560,96 @@ export interface Limits {
   throughput: PersonThroughput;
 }
 
-/** Throughput profile and limits (ADR 0020). Capacity only: never read by eligibility, review or points code. */
-export function throughput(ctx: Ctx, p: PersonRow): PersonThroughput {
-  return throughputOf(ctx, p.id, limitsKey(ctx, p));
+/** Throughput profile and limits (ADR 0020 + self-driving reputation/high-clip scaling). */
+export function throughput(ctx: Ctx, p: PersonRow, opts?: { suppressEarned?: boolean }): PersonThroughput {
+  return throughputOf(ctx, p.id, limitsKey(ctx, p), { ...opts, person: p });
 }
 
-/** Per-tier limits, admin caps and REQ-216 hoarding penalty. */
+/** Per-tier limits, admin caps, self-pick 50% ceiling, and REQ-216 hoarding penalty. */
 export function limits(ctx: Ctx, p: PersonRow): Limits {
   const key = limitsKey(ctx, p);
   const base = ctx.policy.tiers.tiers[key] ?? { leases: 0, open_prs: 0, submissions_per_day: 0 };
-  const th = throughput(ctx, p);
+  const h = ctx.policy.leases.hoarding;
+  const since = iso(new Date(ctx.now().getTime() - h.slot_penalty_days * DAY));
+  // Releases the sweep made (`system_release_reasons`: no-progress) are not the holder's choice and do not count (issue 356).
+  // Nor do guardrail releases (ADR 0043) or `already-reported` releases (Protocol §5.7).
+  const system = ctx.policy.leases.system_release_reasons ?? [];
+  const excludedReasons = ["submitted", "already-reported", GUARDRAIL_REASON, ...system];
+  const { expiries, releases } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const expRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'expired' AND ended_at >= ${since}`;
+      const relRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'released' AND release_reason NOT IN ${sql.in(excludedReasons)} AND ended_at >= ${since}`;
+      return { expiries: expRows[0]?.n ?? 0, releases: relRows[0]?.n ?? 0 };
+    }),
+  );
+  const penalty = !isSchnitzel(p.id, ctx) && (expiries > h.expiries_per_7d || releases > h.non_submitted_releases_per_7d);
+  const th = throughput(ctx, p, { suppressEarned: penalty });
   // A throughput profile may raise the lease count (ADR 0020). The admin caps and the hoarding penalty below still apply.
   let leases = Math.max(base.leases, th.limits.leases ?? base.leases);
   const tierCap = getControl<{ leases?: number }>(ctx, `cap:tier:${key}`);
   if (tierCap?.value.leases !== undefined) leases = Math.min(leases, tierCap.value.leases);
   const personCap = getControl<{ leases?: number }>(ctx, `cap:person:${p.id}`);
   if (personCap?.value.leases !== undefined) leases = personCap.value.leases;
-  const h = ctx.policy.leases.hoarding;
-  const since = iso(new Date(ctx.now().getTime() - h.slot_penalty_days * DAY));
-  const expiries = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'expired' AND ended_at >= ?", p.id, since)?.n ?? 0;
-  // Releases the sweep made (`system_release_reasons`: no-progress) are not the holder's choice and do not count (issue 356).
-  // Nor does a guardrail release (ADR 0043): the holder's model refused the work.
-  const system = ctx.policy.leases.system_release_reasons ?? [];
-  const notSystem = system.length ? ` AND release_reason NOT IN (${system.map(() => "?").join(",")})` : "";
-  const releases = get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'released' AND release_reason NOT IN ('submitted', '${GUARDRAIL_REASON}')${notSystem} AND ended_at >= ?`, p.id, ...system, since)?.n ?? 0;
-  const penalty = expiries > h.expiries_per_7d || releases > h.non_submitted_releases_per_7d;
   if (penalty && leases > 0) leases = Math.max(h.min_slots, leases - 1);
-  return { leases, open_prs: th.limits.open_prs ?? base.open_prs, submissions_per_day: th.limits.submissions_per_day, lease_penalty: penalty, throughput: th };
+  const pickFractionRaw = Number((ctx.policy.leases as { pick_lease_fraction?: unknown }).pick_lease_fraction ?? 0.5);
+  const pickFraction = Number.isFinite(pickFractionRaw) && pickFractionRaw > 0 && pickFractionRaw <= 1 ? pickFractionRaw : 0.5;
+  const max_picked_leases = leases <= 0
+    ? 0
+    : isMaintainer(ctx, p.id) || isSchnitzel(p.id, ctx)
+      ? leases
+      : Math.min(leases, Math.max(penalty ? 0 : 2, Math.floor(leases * pickFraction)));
+  return {
+    leases,
+    max_picked_leases,
+    open_prs: th.limits.open_prs ?? base.open_prs,
+    submissions_per_day: th.limits.submissions_per_day,
+    lease_penalty: penalty,
+    throughput: th,
+  };
+}
+
+/**
+ * New-account lease allowance (policy/tiers.yaml `new_account`, owner decision 2026-12-14). Applies to a T1 person
+ * whose GitHub account is younger than `under_days` and who has no eligibility exception and no throughput profile.
+ * `used` counts every lease the person has ever held. Returns undefined when the rule does not apply.
+ */
+export function newAccountAllowance(ctx: Ctx, p: PersonRow): { total: number; used: number; under_days: number } | undefined {
+  const rule = (ctx.policy.tiers as { new_account?: { under_days?: number; lease_total?: number } }).new_account;
+  const under = Number(rule?.under_days ?? 0);
+  const total = Number(rule?.lease_total ?? 0);
+  if (!(under > 0) || !(total > 0)) return undefined;
+  if (effectiveTier(ctx, p) !== "T1" || isMaintainer(ctx, p.id)) return undefined;
+  const created = new Date(p.created_at).getTime();
+  if (!Number.isFinite(created) || ctx.now().getTime() - created >= under * DAY) return undefined;
+  const th = throughput(ctx, p);
+  if (tierException(ctx, p.id) || (th.profile && th.profile.source !== "earned")) return undefined;
+  const used = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id}`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
+  return { total, used, under_days: under };
 }
 
 export function upsertFromViewer(ctx: Ctx, v: Viewer): { person: PersonRow; created: boolean } {
   const now = iso(ctx.now());
   const existing = personRow(ctx, v.databaseId);
-  if (existing) {
-    run(ctx.db, "UPDATE people SET login = ?, created_at = ?, updated_at = ? WHERE id = ?", v.login, v.createdAt, now, v.databaseId);
-  } else {
-    run(ctx.db, "INSERT INTO people (id, login, created_at, updated_at) VALUES (?, ?, ?, ?)", v.databaseId, v.login, v.createdAt, now);
-  }
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      if (existing) {
+        yield* sql`UPDATE people SET login = ${v.login}, created_at = ${v.createdAt}, updated_at = ${now} WHERE id = ${v.databaseId}`;
+      } else {
+        yield* sql`INSERT INTO people (id, login, created_at, updated_at) VALUES (${v.databaseId}, ${v.login}, ${v.createdAt}, ${now})`;
+      }
+    }),
+  );
   return { person: requirePerson(ctx, v.databaseId), created: !existing };
 }
 
@@ -376,7 +673,14 @@ export function publicPerson(ctx: Ctx, p: PersonRow) {
 export function publicImplementer(ctx: Ctx, id: number): { scope: string[]; source: "roster" | "accepted"; since: string; expires: string | null; affiliation: string | null } | null {
   const r = activeImplementers(ctx.governance, ctx.now()).find((e) => e.id === id);
   if (r) return { scope: r.scope, source: "roster", since: r.granted_at, expires: r.expires, affiliation: r.affiliation };
-  const a = get<{ scope: string; at: string }>(ctx.db, "SELECT scope, at FROM implementer_accepted WHERE person = ?", id);
+  const a = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ scope: string; at: string }>`SELECT scope, at FROM implementer_accepted WHERE person = ${id}`;
+      return rows[0];
+    }),
+  );
   return a ? { scope: parseJson<string[]>(a.scope, []), source: "accepted", since: a.at, expires: null, affiliation: null } : null;
 }
 

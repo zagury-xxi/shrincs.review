@@ -10,10 +10,13 @@ import * as Effect from "effect/Effect";
 import { defaultContext, deriveAll, type FindingOutcome } from "../../../checker/src/derive.ts";
 import { parseBranch, type BranchKind } from "../../../checker/src/pr.ts";
 import { waitsOnOthers } from "../hygiene/gate.ts";
-import type { SweepDiscussion, SweepPull, SweeperDeps, SweeperState } from "./ports.ts";
+import type { SweepCheckRun, SweepDiscussion, SweepPull, SweeperDeps, SweeperState } from "./ports.ts";
 
 const DAY_MS = 86_400_000;
 const SAFETY_MS = 20_000;
+/** Gate runs per page, and the most pages read for one head (each page is one budgeted GitHub call). */
+export const CHECK_RUN_PAGE_SIZE = 100;
+export const MAX_CHECK_RUN_PAGES = 5;
 export const STALE = "hygiene:stale-warning";
 export const CONFLICT = "hygiene:conflict";
 
@@ -49,6 +52,16 @@ export function findingLabels(o: FindingOutcome): string[] {
   return l;
 }
 
+/**
+ * A completed gate run that failed for the PR's own work. A gate that fails only while it waits on approvals or
+ * open-PR quota is not broken work: it never makes a PR stale (issue 1131, tiers-5).
+ */
+function failsOnItsOwn(r: SweepCheckRun): boolean {
+  if (r.status !== "completed" || r.conclusion !== "failure") return false;
+  const reasons = /^reasons: (.*)$/m.exec(r.output?.summary ?? "")?.[1]?.split(", ").filter(Boolean) ?? [];
+  return !(reasons.length > 0 && reasons.every((x) => waitsOnOthers([x]) || x === "limit-open-prs"));
+}
+
 const FND_TITLE = /^(FND-\d{6,})\b/;
 
 export interface SweepResult {
@@ -74,7 +87,7 @@ export class Sweeper {
     return yield* Effect.tryPromise(f);
   }
 
-  private loadState(raw: string | undefined, day: string): SweeperState {
+  private loadState(raw: string | undefined, day: string, nowMs: number): SweeperState {
     let s: SweeperState | undefined;
     try {
       s = raw ? (JSON.parse(raw) as SweeperState) : undefined;
@@ -83,16 +96,29 @@ export class Sweeper {
     }
     const conflict_since = s?.version === 1 && s.conflict_since ? s.conflict_since : {};
     if (!s || s.version !== 1 || s.day !== day) return { version: 1, day, phase: "discussions", conflict_since };
+    const resweepMs = this.d.config.resweepIntervalMinutes !== undefined ? this.d.config.resweepIntervalMinutes * 60_000 : undefined;
+    if (s.phase === "done" && resweepMs !== undefined) {
+      const doneAt = s.completed_at ? Date.parse(s.completed_at) : 0;
+      if (!Number.isFinite(doneAt) || nowMs - doneAt >= resweepMs) {
+        return { version: 1, day, phase: "prs", cursor: "1", conflict_since, ...(s.main_sha ? { main_sha: s.main_sha } : {}) };
+      }
+    }
     return s;
   }
 
-  async run(): Promise<SweepResult> {
+  run(): Promise<SweepResult> {
+    // Unwrap port failures only after budget handling, even if a port rejects with the same tag.
+    return Effect.runPromise(Effect.gen({ self: this }, this.sweep).pipe(Effect.mapError((e) => e.cause)));
+  }
+
+  private *sweep() {
     const now = this.d.now();
     const day = now.toISOString().slice(0, 10);
-    const st = this.loadState(await this.d.state.getObject(), day);
+    const raw = yield* Effect.tryPromise(() => this.d.state.getObject());
+    const st = this.loadState(raw, day, now.getTime());
     const res: SweepResult = { phase: st.phase, done: st.phase === "done", relabelled: 0, warned: [], closed: [], calls: 0 };
     if (res.done) return res;
-    const save = () => this.d.state.putObject(JSON.stringify(st));
+    const save = Effect.tryPromise(() => this.d.state.putObject(JSON.stringify(st)));
     // Keep pages and writes serial: each dispatch consumes budget and a close shifts pagination.
     const scan = Effect.gen({ self: this }, function* () {
       if (st.phase === "discussions") {
@@ -105,11 +131,11 @@ export class Sweeper {
           for (const disc of page.nodes) res.relabelled += yield* this.discussion(disc, byId);
           if (!page.hasNextPage || !page.endCursor) break;
           st.cursor = page.endCursor;
-          yield* Effect.tryPromise(save);
+          yield* save;
         }
         st.phase = "prs";
         st.cursor = "1";
-        yield* Effect.tryPromise(save);
+        yield* save;
       }
       if (st.phase === "prs") {
         for (;;) {
@@ -120,20 +146,20 @@ export class Sweeper {
           const closedHere = pulls.filter((p) => res.closed.some((c) => c.pr === p.number)).length;
           if (pulls.length < this.d.config.pageSize) break;
           st.cursor = String(closedHere > 0 ? pageNo : pageNo + 1);
-          yield* Effect.tryPromise(save);
+          yield* save;
         }
         st.phase = "done";
         st.cursor = undefined;
+        if (this.d.config.resweepIntervalMinutes !== undefined) st.completed_at = now.toISOString();
       }
     });
-    try {
-      await Effect.runPromise(scan.pipe(
-        Effect.catchTag("Sweeper.OutOfBudget", () => Effect.void),
-        Effect.mapError((e) => e.cause),
-      ));
-    } finally {
-      await save();
-    }
+    yield* scan.pipe(
+      Effect.catchTag("Sweeper.OutOfBudget", () => Effect.void),
+      // Save even on a scan defect. As in JS finally, a failed checkpoint wins.
+      Effect.exit,
+      Effect.tap(() => save),
+      Effect.flatten,
+    );
     res.phase = st.phase;
     res.done = st.phase === "done";
     res.calls = this.calls;
@@ -156,21 +182,43 @@ export class Sweeper {
     const current = p.labels.map((l) => l.name);
     const desired: string[] = [];
     const owned = new Set<string>([STALE, CONFLICT]);
-    const kind = KIND_LABEL[parseBranch(p.head.ref)?.kind ?? "deliverable"];
+    const branchInfo = parseBranch(p.head.ref);
+    const isMaintainerOrDraft = p.draft || branchInfo?.kind === "maintainer";
+    const kind = KIND_LABEL[branchInfo?.kind ?? "deliverable"];
     if (kind) desired.push(kind);
 
-    // Staleness (§7.5): failing binding check and no push since the first gate run on this head.
-    const runs = (yield* this.gh(() => this.d.github.listCheckRunsForRef(p.head.sha, { check_name: c.gateCheckName })))
-      .filter((r) => r.head_sha === p.head.sha && r.app?.slug === c.gateAppSlug);
-    const newest = [...runs].sort((a, b) => b.id - a.id)[0];
-    // A gate that fails only while it waits on approvals is not the author's to fix: never stale (issue 1131).
-    const reasons = /^reasons: (.*)$/m.exec(newest?.output?.summary ?? "")?.[1]?.split(", ").filter(Boolean) ?? [];
-    const failing = newest?.status === "completed" && newest.conclusion === "failure" && !waitsOnOthers(reasons);
-    const since = Math.min(...runs.map((r) => Date.parse(r.started_at)).filter(Number.isFinite));
+    // Staleness (§7.5): the binding check has failed, with no push, for N days. Every run on the head is read, not
+    // only the latest: hygiene posts a new run on each re-evaluation, including the one this sweeper's own
+    // stale-warning label triggers, so the latest run alone would restart the clock and the close would never come.
+    const listed: SweepCheckRun[] = [];
+    let truncated = false;
+    for (let page = 1; ; page++) {
+      const batch = yield* this.gh(() => this.d.github.listCheckRunsForRef(p.head.sha, { check_name: c.gateCheckName, per_page: CHECK_RUN_PAGE_SIZE, page }));
+      listed.push(...batch);
+      if (batch.length < CHECK_RUN_PAGE_SIZE) break;
+      if (page >= MAX_CHECK_RUN_PAGES) {
+        // GitHub does not document the order of `filter=all`, so the newest run may be among those not read: the
+        // PR may then be warned but is never closed as stale on this listing.
+        truncated = true;
+        this.d.log("sweeper.check_runs_truncated", { pr: p.number, head_sha: p.head.sha, pages: page, runs: listed.length });
+        break;
+      }
+    }
+    const runs = listed.filter((r) => r.head_sha === p.head.sha && r.app?.slug === c.gateAppSlug).sort((a, b) => b.id - a.id);
+    // The age is that of the current failing streak: the newest runs back to the last one that passed, was still
+    // running, or failed only while waiting on others. A gate that passed for days and has just turned red is new
+    // failing work, not stale work, and goes through the warning first.
+    const streak: SweepCheckRun[] = [];
+    for (const r of runs) {
+      if (!failsOnItsOwn(r)) break;
+      streak.push(r);
+    }
+    const failing = streak.length > 0;
+    const since = Math.min(...streak.map((r) => Date.parse(r.started_at)).filter(Number.isFinite));
     const age = failing && Number.isFinite(since) ? now - since : 0;
     let close: string | undefined;
-    if (failing && age >= c.staleCloseDays * DAY_MS) close = "stale";
-    else if (failing && age >= c.staleWarnDays * DAY_MS) desired.push(STALE);
+    if (!isMaintainerOrDraft && failing && !truncated && age >= c.staleCloseDays * DAY_MS) close = "stale";
+    else if (!isMaintainerOrDraft && failing && age >= c.staleWarnDays * DAY_MS) desired.push(STALE);
 
     // Merge conflicts (§7.5): attention, then close after N days.
     const m = yield* this.gh(() => this.d.github.getPull(p.number));
@@ -178,7 +226,7 @@ export class Sweeper {
     if (m.mergeable === false || m.mergeable_state === "dirty") {
       st.conflict_since[key] ??= new Date(now).toISOString();
       desired.push(CONFLICT);
-      if (!close && now - Date.parse(st.conflict_since[key]!) >= c.conflictCloseDays * DAY_MS) close = "conflict-unresolved";
+      if (!isMaintainerOrDraft && !close && now - Date.parse(st.conflict_since[key]!) >= c.conflictCloseDays * DAY_MS) close = "conflict-unresolved";
     } else if (m.mergeable === true) delete st.conflict_since[key];
     else if (current.includes(CONFLICT)) desired.push(CONFLICT); // unknown: keep what is there
 

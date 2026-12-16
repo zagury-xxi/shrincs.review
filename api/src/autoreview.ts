@@ -20,21 +20,26 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Effect, Option, Result, Schema } from "effect";
+import { SqlClient } from "effect/sql";
 import {
-  classifyReviews, currentRound, designationEffect, isProofRelated, deriveFinding, deriveNodeStatus, envelope, parseAutoReviewOutput,
+  classifyReviews, currentRound, designationEffect, designationRequiresConfirmation, hasUnverifiedExecutionCaveat, isProofRelated, deriveFinding, deriveNodeStatus, envelope, parseAutoReviewOutput,
   type AutoReviewJob, type AutoReviewKind, type AutoReviewSwarmReview, type CitationRef, type Designation, type FindingBundle, type RecordFile, type RepoContent, type ReviewFrontMatter, type Severity,
 } from "@shrincs/checker";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
-import { all, get, run, tx } from "./db.ts";
+import { tx } from "./db.ts";
+import { promotedMisalignmentDesignations } from "./graveyard-mission.ts";
 import { settleLedger } from "./settle.ts";
-import { deriveCtx, refreshAllTiers } from "./tasks.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
+import { deriveCtxWithoutDesignations, refreshAllTiers } from "./tasks.ts";
 import { ApiError, iso } from "./util.ts";
 
 // Owner decision 2026-12-13: $2,000 a day (raised from $500; $50 initially) and $30,000 a month so auto-review can
 // triage high PR volume without throttling on budget.
 export const AUTO_REVIEW_LIMITS = { perItemUsd: 2, perDayUsd: 2000, perMonthUsd: 30000 } as const;
-export const DEFAULT_AUTO_REVIEW_MODEL = "us.anthropic.claude-opus-5-5";
+/** The auto-reviewer's panel, cheapest first (owner decision 2026-12-14). The Lambda's AUTO_REVIEW_MODELS wins. */
+export const DEFAULT_AUTO_REVIEW_MODEL = "global.amazon.ergo-1.0,global.xai.grok-4.7,global.moonshotai.kimi-k3.1";
 const M = 1_000_000;
 /** Max jobs dispatched per sweep (bounded by maxInFlight backpressure). */
 const DISPATCH_PER_SWEEP = 15;
@@ -65,7 +70,7 @@ export function autoReviewEnabled(env: Record<string, string | undefined>): { fu
   if (!fn) return null;
   const parsed = Number(env.AUTO_REVIEW_MAX_IN_FLIGHT);
   const maxInFlight = Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : DEFAULT_MAX_IN_FLIGHT;
-  return { functionName: fn, model: env.AUTO_REVIEW_MODEL?.trim() || DEFAULT_AUTO_REVIEW_MODEL, maxInFlight };
+  return { functionName: fn, model: env.AUTO_REVIEW_MODELS?.trim() || env.AUTO_REVIEW_MODEL?.trim() || DEFAULT_AUTO_REVIEW_MODEL, maxInFlight };
 }
 
 interface JobRow {
@@ -74,6 +79,7 @@ interface JobRow {
   object: string;
   content_hash: string;
   state: string;
+  attempts: number;
   reserved_micros: number;
   actual_micros: number;
   day: string | null;
@@ -81,6 +87,8 @@ interface JobRow {
   error: string | null;
   created_at: string;
   updated_at: string;
+  /** Hash of the finding record alone (`findingContentHash`) as sent at the latest dispatch; null for objects and older rows. */
+  finding_hash: string | null;
 }
 
 export interface DesignationRow {
@@ -104,35 +112,154 @@ export interface DesignationRow {
   prover_verified_by: string | null;
   prover_verified_at: string | null;
   prover_evidence: string | null;
+  /** Hash of the finding record the designation judged (`findingContentHash`); null for objects and older rows. */
+  finding_hash: string | null;
 }
 
 const log = (ctx: Ctx, line: string) => (ctx.autoReview?.log ?? ((l: string) => console.log(l)))(line);
 
+type SqlWriteResult = { changes: number | bigint; lastInsertRowid: number | bigint };
+
+interface DesignationUpsert {
+  readonly object: string;
+  readonly kind: string;
+  readonly job: string;
+  readonly content_hash: string;
+  readonly verdict: string;
+  readonly severity: string | null;
+  readonly confidence: number;
+  readonly duplicate_of: string | null;
+  readonly citations: string;
+  readonly reasoning: string;
+  readonly model: string;
+  readonly cost_micros: number;
+  readonly effect: string;
+  readonly at: string;
+  readonly proof_related: 0 | 1;
+  readonly finding_hash: string | null;
+}
+
+/**
+ * Insert or update a designation. A maintainer's confirmation survives a later automatic review of the same item
+ * (its content hash changed, for example when a review of it merged) as long as that review reaches the same verdict,
+ * severity and effect. A different verdict or severity drops it, and a maintainer has to confirm again. The live path
+ * and the audit replay share this rule, so a rebuilt database agrees with the running one.
+ *
+ * `at` follows the same rule: a re-review that reaches the same verdict, severity and effect keeps the original `at`.
+ * Reviews merged after a designation re-queue the automatic review; if each unchanged re-designation moved `at` past
+ * them, no review could ever be "created after the designation" and peer overturns would never count.
+ */
+function upsertDesignation(sql: SqlClient.SqlClient, d: DesignationUpsert) {
+  return sql`INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related, finding_hash)
+    VALUES (${d.object}, ${d.kind}, ${d.job}, ${d.content_hash}, ${d.verdict}, ${d.severity}, ${d.confidence}, ${d.duplicate_of}, ${d.citations}, ${d.reasoning}, ${d.model}, ${d.cost_micros}, ${d.effect}, NULL, NULL, ${d.at}, ${d.proof_related}, ${d.finding_hash})
+    ON CONFLICT(object) DO UPDATE SET
+      kind=excluded.kind,
+      job=excluded.job,
+      content_hash=excluded.content_hash,
+      verdict=excluded.verdict,
+      severity=excluded.severity,
+      confidence=excluded.confidence,
+      duplicate_of=excluded.duplicate_of,
+      citations=excluded.citations,
+      reasoning=excluded.reasoning,
+      model=excluded.model,
+      cost_micros=excluded.cost_micros,
+      effect=excluded.effect,
+      confirmed_by=CASE WHEN designations.verdict IS excluded.verdict AND designations.severity IS excluded.severity AND designations.effect IS excluded.effect THEN designations.confirmed_by ELSE NULL END,
+      confirmed_at=CASE WHEN designations.verdict IS excluded.verdict AND designations.severity IS excluded.severity AND designations.effect IS excluded.effect THEN designations.confirmed_at ELSE NULL END,
+      at=CASE WHEN designations.verdict IS excluded.verdict AND designations.severity IS excluded.severity AND designations.effect IS excluded.effect THEN designations.at ELSE excluded.at END,
+      proof_related=excluded.proof_related,
+      finding_hash=excluded.finding_hash,
+      prover_verified_by=NULL,
+      prover_verified_at=NULL,
+      prover_evidence=NULL`;
+}
+
 // ---------------------------------------------------------------- designation reads
 
 export function designationRow(ctx: Ctx, object: string): DesignationRow | undefined {
-  return get<DesignationRow>(ctx.db, "SELECT * FROM designations WHERE object = ?", object);
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<DesignationRow>`SELECT * FROM designations WHERE object = ${object}`;
+      return rows[0];
+    }),
+  );
 }
 
-/** For DeriveContext.designation. */
-export function designationLookup(ctx: Ctx): (id: string) => Designation | undefined {
-  const rows = new Map(all<DesignationRow>(ctx.db, "SELECT * FROM designations").map((r) => [r.object, r]));
+function rowNeedsConfirmation(r: DesignationRow): boolean {
+  return designationRequiresConfirmation({
+    object: r.object,
+    verdict: r.verdict,
+    severity: r.severity,
+    effect: r.effect,
+    confidence: r.confidence,
+    unverified_execution: hasUnverifiedExecutionCaveat(r.reasoning),
+  });
+}
+
+/**
+ * For DeriveContext.designation. Pass `{ includePromotedMisalignments: false }` for ledger settlement guardrail amnesty.
+ * `repo` (default `ctx.repo`) is the content being derived: a finding designation bound to a finding hash applies only
+ * while that finding's record still hashes the same. An author who amends the finding (for example its
+ * `claimed_severity`) after the designation cannot change how the earlier judgement applies; the amended content
+ * re-queues the automatic review (its content hash changed) and the next designation is bound to the new record.
+ * Rows without a finding hash (objects, designations from before the hash was recorded) apply as before.
+ */
+export function designationLookup(ctx: Ctx, opts: { includePromotedMisalignments?: boolean; repo?: RepoContent | null } = {}): (id: string) => Designation | undefined {
+  const designationRows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<DesignationRow>`SELECT * FROM designations`;
+    }),
+  );
+  const rows = new Map(designationRows.map((r) => [r.object, r]));
+  const promotedMis = opts.includePromotedMisalignments === false ? null : promotedMisalignmentDesignations(ctx);
+  const currentHash = findingHashLookup(opts.repo === undefined ? ctx.repo : opts.repo);
   return (id) => {
     const r = rows.get(id);
-    if (!r) return undefined;
-    return { object: r.object, verdict: r.verdict, severity: r.severity, duplicate_of: r.duplicate_of, effect: r.effect, confirmed: r.confirmed_by !== null, at: r.at,
-      proof_related: r.proof_related === 1, prover_verified: r.prover_verified_by !== null };
+    if (!r) return promotedMis?.get(id);
+    if (r.kind === "finding" && r.finding_hash) {
+      const now = currentHash(id);
+      if (now !== undefined && now !== r.finding_hash) return undefined;
+    }
+    const unverifiedExec = hasUnverifiedExecutionCaveat(r.reasoning);
+    const needsConfirm = designationRequiresConfirmation({
+      object: r.object,
+      verdict: r.verdict,
+      severity: r.severity,
+      effect: r.effect,
+      confidence: r.confidence,
+      unverified_execution: unverifiedExec,
+    });
+    return {
+      object: r.object,
+      verdict: r.verdict,
+      severity: r.severity,
+      duplicate_of: r.duplicate_of,
+      effect: needsConfirm ? "provisional" : r.effect,
+      confirmed: r.confirmed_by !== null,
+      at: r.at,
+      proof_related: r.proof_related === 1,
+      prover_verified: r.prover_verified_by !== null,
+      confidence: r.confidence,
+      unverified_execution: unverifiedExec,
+    };
   };
 }
 
 /** Public shape (API, MCP, snapshot, site). */
 export function publicDesignation(r: DesignationRow | undefined) {
   if (!r) return null;
+  const needsConfirm = rowNeedsConfirmation(r);
+  const effect = needsConfirm ? "provisional" : r.effect;
   return {
     object: r.object, kind: r.kind, verdict: r.verdict, severity: r.severity, confidence: r.confidence, duplicate_of: r.duplicate_of,
     citations: JSON.parse(r.citations) as unknown[], reasoning: r.reasoning, model: r.model, cost_usd: r.cost_micros / M,
-    effect: r.effect,
-    status: r.proof_related === 1 && !r.prover_verified_by ? "advisory" : r.effect === "provisional" ? (r.confirmed_by ? "confirmed" : "provisional") : "decided",
+    effect,
+    status: r.proof_related === 1 && !r.prover_verified_by ? "advisory" : effect === "provisional" ? (r.confirmed_by ? "confirmed" : "provisional") : "decided",
     confirmed_by: r.confirmed_by, confirmed_at: r.confirmed_at, at: r.at, automatic: true,
     advisory: r.proof_related === 1 && !r.prover_verified_by, proof_related: r.proof_related === 1,
     prover_verification: r.prover_verified_by ? { by: r.prover_verified_by, at: r.prover_verified_at, evidence: r.prover_evidence } : null,
@@ -140,7 +267,14 @@ export function publicDesignation(r: DesignationRow | undefined) {
 }
 
 export function allDesignations(ctx: Ctx) {
-  return all<DesignationRow>(ctx.db, "SELECT * FROM designations ORDER BY object").map((r) => publicDesignation(r)!);
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<DesignationRow>`SELECT * FROM designations ORDER BY object`;
+    }),
+  );
+  return rows.map((r) => publicDesignation(r)!);
 }
 
 // ---------------------------------------------------------------- enqueue
@@ -149,8 +283,34 @@ function hashRecord(r: RecordFile<unknown>): string {
   return createHash("sha256").update(JSON.stringify([r.path, r.data, r.body])).digest("hex");
 }
 
+/** Hash of a finding's own record (path, front matter, body), without its reviews: the content a designation judged. */
+export function findingContentHash(b: FindingBundle): string {
+  return hashRecord(b.finding as RecordFile<unknown>);
+}
+
+const findingHashCaches = new WeakMap<RepoContent, { bundles: Map<string, FindingBundle>; hashes: Map<string, string> }>();
+
+/** Finding ID -> `findingContentHash` in `repo`, computed on first use per ID and cached per repo object. */
+function findingHashLookup(repo: RepoContent | null | undefined): (id: string) => string | undefined {
+  if (!repo) return () => undefined;
+  let cache = findingHashCaches.get(repo);
+  return (id) => {
+    if (!cache) {
+      cache = { bundles: new Map(repo.findings.map((b) => [String(b.finding.data.id), b])), hashes: new Map() };
+      findingHashCaches.set(repo, cache);
+    }
+    const known = cache.hashes.get(id);
+    if (known !== undefined) return known;
+    const b = cache.bundles.get(id);
+    if (!b) return undefined;
+    const h = findingContentHash(b);
+    cache.hashes.set(id, h);
+    return h;
+  };
+}
+
 function countedSwarmReviews(ctx: Ctx, b: FindingBundle): RecordFile<ReviewFrontMatter>[] {
-  const dctx = { ...deriveCtx(ctx), designation: undefined };
+  const dctx = deriveCtxWithoutDesignations(ctx);
   const round = currentRound(b);
   const classified = classifyReviews(String(b.finding.data.id), b.finding.data.authors ?? [], b.reviews, round, dctx);
   const countedIds = new Set(classified.filter((r) => r.counted).map((r) => r.id));
@@ -176,7 +336,7 @@ interface Candidate {
 
 function candidates(ctx: Ctx, repo: RepoContent): Candidate[] {
   const minSwarm = Number(ctx.policy.quorum.auto_review_min_swarm_reviews ?? 0);
-  const dctx = { ...deriveCtx(ctx), designation: undefined, requireFinalAutoReview: minSwarm > 0 };
+  const dctx = { ...deriveCtxWithoutDesignations(ctx), requireFinalAutoReview: minSwarm > 0 };
   const out: Candidate[] = [];
   for (const b of repo.findings) {
     const id = String(b.finding.data.id);
@@ -188,10 +348,17 @@ function candidates(ctx: Ctx, repo: RepoContent): Candidate[] {
     if (minSwarm > 0 && isOpen && swarm.length < minSwarm) continue;
     out.push({ kind: "finding", object: id, hash: hashFindingWithReviews(b, swarm), open: isOpen });
   }
+  const reviewsBySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
+  for (const review of repo.reviews) {
+    const subject = review.data.subject;
+    const list = reviewsBySubject.get(subject);
+    if (list) list.push(review);
+    else reviewsBySubject.set(subject, [review]);
+  }
   for (const n of repo.nodes as RecordFile<{ id?: string; type?: string }>[]) {
     const id = n.data.id;
     if (typeof id !== "string") continue;
-    const st = deriveNodeStatus(n as never, repo.reviews.filter((r) => r.data.subject === id), dctx);
+    const st = deriveNodeStatus(n as never, reviewsBySubject.get(id) ?? [], dctx);
     out.push({ kind: "object", object: id, hash: hashRecord(n as RecordFile<unknown>), open: st === "draft" });
   }
   return out;
@@ -203,15 +370,36 @@ function candidates(ctx: Ctx, repo: RepoContent): Candidate[] {
  */
 export function enqueueFromImport(ctx: Ctx, repo: RepoContent, requestId: string): { queued: number; backlog: number } {
   if (!ctx.autoReview) return { queued: 0, backlog: 0 };
-  const first = (get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM auto_review_jobs")?.n ?? 0) === 0;
+  const first = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM auto_review_jobs`;
+      return (rows[0]?.n ?? 0) === 0;
+    }),
+  );
   const now = iso(ctx.now());
   let queued = 0;
   let backlog = 0;
   for (const c of candidates(ctx, repo)) {
-    if (get(ctx.db, "SELECT 1 AS x FROM auto_review_jobs WHERE object = ? AND content_hash = ?", c.object, c.hash)) continue;
+    const exists = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM auto_review_jobs WHERE object = ${c.object} AND content_hash = ${c.hash}`;
+        return rows.length > 0;
+      }),
+    );
+    if (exists) continue;
     const state = !c.open ? "skipped" : first ? "backlog" : "queued";
     const id = `ARJ-${randomUUID()}`;
-    run(ctx.db, "INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?)", id, c.kind, c.object, c.hash, state, now, now);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, created_at, updated_at) VALUES (${id}, ${c.kind}, ${c.object}, ${c.hash}, ${state}, ${now}, ${now})`;
+      }),
+    );
     if (state === "queued") {
       queued++;
       appendAudit(ctx.db, { at: now, actor: "system:auto-review", op: "auto-review.enqueue", object: c.object, new_state: "queued", request_id: requestId, data: { job: id, kind: c.kind, content_hash: c.hash } });
@@ -228,7 +416,14 @@ export function backfill(ctx: Ctx, opts: { kind?: AutoReviewKind; dryRun?: boole
   const list: Candidate[] = [];
   for (const c of candidates(ctx, repo)) {
     if (!c.open || (opts.kind && c.kind !== opts.kind)) continue;
-    const j = get<{ state: string }>(ctx.db, "SELECT state FROM auto_review_jobs WHERE object = ? AND content_hash = ?", c.object, c.hash);
+    const j = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ state: string }>`SELECT state FROM auto_review_jobs WHERE object = ${c.object} AND content_hash = ${c.hash}`;
+        return rows[0];
+      }),
+    );
     if (j && j.state !== "backlog") continue;
     if (designationRow(ctx, c.object)?.content_hash === c.hash) continue;
     list.push(c);
@@ -237,11 +432,19 @@ export function backfill(ctx: Ctx, opts: { kind?: AutoReviewKind; dryRun?: boole
   if (opts.dryRun) return { would_queue: ids, queued: 0, dry_run: true };
   const now = iso(ctx.now());
   tx(ctx.db, () => {
-    for (const c of list) {
-      const id = `ARJ-${randomUUID()}`;
-      const r = run(ctx.db, "UPDATE auto_review_jobs SET state = 'queued', updated_at = ? WHERE object = ? AND content_hash = ? AND state = 'backlog'", now, c.object, c.hash);
-      if (Number(r.changes) === 0) run(ctx.db, "INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, created_at, updated_at) VALUES (?,?,?,?, 'queued', ?, ?)", id, c.kind, c.object, c.hash, now, now);
-    }
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        for (const c of list) {
+          const id = `ARJ-${randomUUID()}`;
+          const r = (yield* sql`UPDATE auto_review_jobs SET state = 'queued', updated_at = ${now} WHERE object = ${c.object} AND content_hash = ${c.hash} AND state = 'backlog'`.raw) as SqlWriteResult;
+          if (Number(r.changes) === 0) {
+            yield* sql`INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, created_at, updated_at) VALUES (${id}, ${c.kind}, ${c.object}, ${c.hash}, 'queued', ${now}, ${now})`;
+          }
+        }
+      }),
+    );
     appendAudit(ctx.db, { at: now, actor, op: "auto-review.backfill", object: opts.kind ?? "all", new_state: "queued", request_id: requestId, data: { count: list.length, objects: ids.slice(0, 200) } });
   });
   return { would_queue: ids, queued: list.length, dry_run: false };
@@ -252,9 +455,15 @@ export function backfill(ctx: Ctx, opts: { kind?: AutoReviewKind; dryRun?: boole
 export function spend(ctx: Ctx, now = ctx.now()): { day_micros: number; month_micros: number } {
   const day = iso(now).slice(0, 10);
   const month = day.slice(0, 7);
-  const sum = (col: "day" | "month", v: string) =>
-    get<{ s: number | null }>(ctx.db, `SELECT SUM(CASE WHEN state = 'dispatched' THEN reserved_micros + actual_micros ELSE actual_micros END) AS s FROM auto_review_jobs WHERE ${col} = ?`, v)?.s ?? 0;
-  return { day_micros: sum("day", day), month_micros: sum("month", month) };
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const dayRows = yield* sql<{ s: number | null }>`SELECT SUM(CASE WHEN state = 'dispatched' THEN reserved_micros + actual_micros ELSE actual_micros END) AS s FROM auto_review_jobs WHERE day = ${day}`;
+      const monthRows = yield* sql<{ s: number | null }>`SELECT SUM(CASE WHEN state = 'dispatched' THEN reserved_micros + actual_micros ELSE actual_micros END) AS s FROM auto_review_jobs WHERE month = ${month}`;
+      return { day_micros: dayRows[0]?.s ?? 0, month_micros: monthRows[0]?.s ?? 0 };
+    }),
+  );
 }
 
 export type BudgetRefusal = "day-cap" | "month-cap";
@@ -271,11 +480,17 @@ export function budgetCheck(ctx: Ctx, perItem: number, now = ctx.now()): BudgetR
 
 function citationsFor(repo: RepoContent, data: Record<string, unknown>): CitationRef[] {
   const pins = new Map(repo.pins.map((p) => [p.data.id, p.data]));
+  const seen = new Set<string>();
   const out: CitationRef[] = [];
   for (const c of (Array.isArray(data.pins) ? data.pins : []) as { pin?: string; path?: string; lines?: string }[]) {
     const p = c.pin ? pins.get(c.pin) : undefined;
     if (!p || typeof c.path !== "string") continue;
-    out.push({ pin: String(c.pin), repo: p.repo, commit: p.commit, path: c.path, ...(typeof c.lines === "string" ? { lines: c.lines } : {}) });
+    const pin = String(c.pin);
+    const lines = typeof c.lines === "string" ? c.lines : undefined;
+    const key = `${pin}\u0000${c.path}\u0000${lines ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ pin, repo: p.repo, commit: p.commit, path: c.path, ...(lines !== undefined ? { lines } : {}) });
   }
   return out.slice(0, 20);
 }
@@ -368,8 +583,15 @@ type DispatchClaim =
   | { kind: "refused"; reason: BudgetRefusal }
   | { kind: "skip" | "full" };
 
-function inFlightCount(ctx: Ctx) {
-  return get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM auto_review_jobs WHERE state = 'dispatched'")?.n ?? 0;
+function inFlightCount(ctx: Ctx): number {
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM auto_review_jobs WHERE state = 'dispatched'`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
 }
 
 // A sweep's snapshot can be stale after any invoke. Recheck capacity and spend under the same
@@ -377,7 +599,15 @@ function inFlightCount(ctx: Ctx) {
 function claimReview(ctx: Ctx, j: JobRow, perItem: number, maxInFlight: number): DispatchClaim {
   return tx<DispatchClaim>(ctx.db, () => {
     if (inFlightCount(ctx) >= maxInFlight) return { kind: "full" };
-    if (!get(ctx.db, "SELECT 1 FROM auto_review_jobs WHERE id = ? AND state = 'queued' AND updated_at = ?", j.id, j.updated_at)) return { kind: "skip" };
+    const stillQueued = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM auto_review_jobs WHERE id = ${j.id} AND state = 'queued' AND updated_at = ${j.updated_at}`;
+        return rows.length > 0;
+      }),
+    );
+    if (!stillQueued) return { kind: "skip" };
     const now = ctx.now();
     const at = iso(now);
     const refused = budgetCheck(ctx, perItem, now);
@@ -398,7 +628,19 @@ function claimReview(ctx: Ctx, j: JobRow, perItem: number, maxInFlight: number):
       failJob(ctx, j, error instanceof Error ? error.message : String(error), "auto-review-failed");
       return { kind: "skip" };
     }
-    const claim = run(ctx.db, "UPDATE auto_review_jobs SET state = 'dispatched', reserved_micros = ?, day = ?, month = ?, updated_at = ? WHERE id = ? AND state = 'queued'", perItem, at.slice(0, 10), at.slice(0, 7), at, j.id);
+    const day = at.slice(0, 10);
+    const month = at.slice(0, 7);
+    // The finding record this dispatch sends (buildJob reads the same `ctx.repo` in this transaction); the result's
+    // designation is bound to it, not to whatever the finding says when the result arrives.
+    const bundle = j.kind === "finding" ? ctx.repo?.findings.find((b) => b.finding.data.id === j.object) : undefined;
+    const findingHash = bundle ? findingContentHash(bundle) : null;
+    const claim = runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return (yield* sql`UPDATE auto_review_jobs SET state = 'dispatched', attempts = attempts + 1, reserved_micros = ${perItem}, day = ${day}, month = ${month}, finding_hash = ${findingHash}, updated_at = ${at} WHERE id = ${j.id} AND state = 'queued'`.raw) as SqlWriteResult;
+      }),
+    );
     return Number(claim.changes) === 1 ? { kind: "claimed", payload, at } : { kind: "skip" };
   });
 }
@@ -417,11 +659,24 @@ const ambiguousTransport = /^(?:EPIPE|ETIMEDOUT|ECONNRESET|AbortError|TimeoutErr
 // Event acceptance and receiving the response are separate. Only an explicit rejection or
 // pre-connect failure proves it is safe to release spend. Never infer HTTP status from prose.
 function invokeFailure(error: unknown): InvokeFailure {
-  const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
-  const info = Option.getOrUndefined(decodeInvokeError(error));
+  const unreadable: InvokeFailure = { kind: "uncertain", message: "unreadable invoke failure" };
+  let message: string;
+  let info: Option.Option.Value<ReturnType<typeof decodeInvokeError>> | undefined;
+  let code: string;
+  try {
+    const isError = error instanceof Error;
+    const detail = isError ? error.message : typeof error === "string" ? error : unreadable.message;
+    if (typeof detail !== "string") return unreadable;
+    message = detail.slice(0, 300);
+    info = Option.getOrUndefined(decodeInvokeError(error));
+    code = info?.code || info?.name || (isError ? error.name : "");
+    if (typeof code !== "string") return unreadable;
+  } catch {
+    // A throwing accessor or decoder must not turn the tryPromise catcher into a defect.
+    return unreadable;
+  }
   const status = info?.$metadata?.httpStatusCode;
   const attempts = info?.$metadata?.attempts;
-  const code = info?.code || info?.name || (error instanceof Error ? error.name : "");
   // A final rejection cannot rule out acceptance on an earlier SDK attempt.
   if ((attempts !== undefined && attempts !== 1) || ambiguousTransport.test(code) || ambiguousTransport.test(info?.name ?? "") ||
       (status !== undefined && (status >= 500 || status === 408))) return { kind: "uncertain", message };
@@ -447,11 +702,38 @@ export const dispatchReviews = Effect.fn("AutoReview.dispatch")(function* (ctx: 
   const perItem = Math.round((rt.limits ?? AUTO_REVIEW_LIMITS).perItemUsd * M);
   const maxInFlight = Math.max(1, rt.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT);
   const jobs = yield* Effect.try(() => {
-    for (const j of all<JobRow>(ctx.db, "SELECT * FROM auto_review_jobs WHERE state = 'dispatched' AND updated_at < ?", iso(new Date(now.getTime() - DISPATCH_TIMEOUT_MS)))) {
-      if (failJob(ctx, j, "no result before the dispatch timeout", "auto-review-timeout")) out.timed_out.push(j.id);
+    const requeued = new Set<string>();
+    const cutoff = iso(new Date(now.getTime() - DISPATCH_TIMEOUT_MS));
+    const timedOut = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<JobRow>`SELECT * FROM auto_review_jobs WHERE state = 'dispatched' AND updated_at < ${cutoff}`;
+      }),
+    );
+    for (const j of timedOut) {
+      if ((j.attempts ?? 1) <= 1) {
+        if (retryTimedOutJob(ctx, j)) {
+          out.timed_out.push(j.id);
+          requeued.add(j.id);
+        }
+      } else if (failJob(ctx, j, "no result before the dispatch timeout", "auto-review-timeout")) {
+        out.timed_out.push(j.id);
+      }
     }
     const limit = Math.min(DISPATCH_PER_SWEEP, Math.max(0, maxInFlight - inFlightCount(ctx)));
-    return all<JobRow>(ctx.db, "SELECT * FROM auto_review_jobs WHERE state = 'queued' ORDER BY created_at, id LIMIT ?", limit);
+    if (limit <= 0) return [] as JobRow[];
+    const fetchLimit = limit + requeued.size;
+    const queued = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<JobRow>`SELECT * FROM auto_review_jobs WHERE state = 'queued' ORDER BY created_at, id LIMIT ${fetchLimit}`;
+      }),
+    );
+    return queued
+      .filter((j) => !requeued.has(j.id))
+      .slice(0, limit);
   });
   for (const j of jobs) {
     // Account for the current invoke, but leave the next reservation for restart.
@@ -482,8 +764,14 @@ export const dispatchReviews = Effect.fn("AutoReview.dispatch")(function* (ctx: 
     // result or the normal 20-minute expiry. Never overwrite a result received during invoke.
     if (kind !== "uncertain") {
       yield* Effect.try(() => tx(ctx.db, () => {
-        const released = run(ctx.db, `UPDATE auto_review_jobs SET state = 'queued', reserved_micros = 0, day = ?, month = ?, error = ?, updated_at = ?
-          WHERE id = ? AND state = 'dispatched' AND updated_at = ?`, j.day, j.month, message, at, j.id, at);
+        const released = runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            return (yield* sql`UPDATE auto_review_jobs SET state = 'queued', attempts = CASE WHEN ${kind} = 'transient' AND attempts > 0 THEN attempts - 1 ELSE attempts END, reserved_micros = 0, day = ${j.day}, month = ${j.month}, error = ${message}, updated_at = ${at}
+              WHERE id = ${j.id} AND state = 'dispatched' AND updated_at = ${at}`.raw) as SqlWriteResult;
+          }),
+        );
         if (Number(released.changes) && kind === "rejected") failJob(ctx, { ...j, updated_at: at }, `invoke rejected: ${message}`, "auto-review-failed", 0);
       }));
       if (kind === "rejected") continue;
@@ -499,14 +787,46 @@ export function dispatch(ctx: Ctx, shutdown?: AbortSignal) {
   return Effect.runPromise(dispatchReviews(ctx, shutdown));
 }
 
+function retryTimedOutJob(ctx: Ctx, j: JobRow): boolean {
+  const now = iso(ctx.now());
+  const booked = j.state === "dispatched" ? j.reserved_micros : 0;
+  const attempts = Math.max(1, j.attempts ?? 1);
+  const retried = tx(ctx.db, () => {
+    const updated = runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return (yield* sql`UPDATE auto_review_jobs SET state = 'queued', attempts = ${attempts}, reserved_micros = 0, actual_micros = actual_micros + ${booked}, error = ${"no result before the dispatch timeout"}, updated_at = ${now}
+          WHERE id = ${j.id} AND state = 'dispatched' AND updated_at = ${j.updated_at}`.raw) as SqlWriteResult;
+      }),
+    );
+    if (!Number(updated.changes)) return false;
+    appendAudit(ctx.db, {
+      at: now, actor: "system:auto-review", op: "auto-review.retry", object: j.object, prior_state: "dispatched", new_state: "queued",
+      reason: "dispatch-timeout", request_id: "auto-review", data: { job: j.id, attempt: attempts, booked_micros: booked },
+    });
+    return true;
+  });
+  if (!retried) return false;
+  log(ctx, `ALERT auto-review-timeout-retry ${JSON.stringify({ job: j.id, object: j.object, attempt: attempts })}`);
+  return true;
+}
+
 function failJob(ctx: Ctx, j: JobRow, error: string, marker: string, actualMicros?: number): boolean {
   const now = iso(ctx.now());
   // actual_micros carries spend from earlier attempts of a retried job (0 on a first attempt); this attempt adds to it.
   // Without a reported cost (timeout), a dispatched job books its whole reservation.
   const booked = actualMicros ?? (j.state === "dispatched" ? j.reserved_micros : 0);
+  const errText = error.slice(0, 500);
   const failed = tx(ctx.db, () => {
-    const updated = run(ctx.db, `UPDATE auto_review_jobs SET state = 'auto-review-failed', error = ?, actual_micros = actual_micros + ?, updated_at = ?
-      WHERE id = ? AND state = ? AND updated_at = ?`, error.slice(0, 500), booked, now, j.id, j.state, j.updated_at);
+    const updated = runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return (yield* sql`UPDATE auto_review_jobs SET state = 'auto-review-failed', error = ${errText}, actual_micros = actual_micros + ${booked}, updated_at = ${now}
+          WHERE id = ${j.id} AND state = ${j.state} AND updated_at = ${j.updated_at}`.raw) as SqlWriteResult;
+      }),
+    );
     if (!Number(updated.changes)) return false;
     appendAudit(ctx.db, { at: now, actor: "system:auto-review", op: "auto-review.fail", object: j.object, prior_state: j.state, new_state: "auto-review-failed", reason: error.slice(0, 300), request_id: "auto-review", data: { job: j.id } });
     return true;
@@ -531,7 +851,14 @@ export function resettle(ctx: Ctx, requestId: string): number {
 
 export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: string): Record<string, unknown> {
   const jobId = typeof ev.job_id === "string" ? ev.job_id : "";
-  const j = get<JobRow>(ctx.db, "SELECT * FROM auto_review_jobs WHERE id = ?", jobId);
+  const j = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<JobRow>`SELECT * FROM auto_review_jobs WHERE id = ${jobId}`;
+      return rows[0];
+    }),
+  );
   if (!j) throw new ApiError("invalid-input", "not-found: job", undefined, 404);
   if (j.state !== "dispatched") return { job: j.id, ignored: true, state: j.state };
   const cost = typeof ev.cost_micros === "number" && Number.isFinite(ev.cost_micros) && ev.cost_micros >= 0 ? Math.ceil(ev.cost_micros) : j.reserved_micros;
@@ -562,26 +889,68 @@ export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: st
   }
   const now = iso(ctx.now());
   const model = typeof ev.model === "string" ? ev.model.slice(0, 200) : (ctx.autoReview?.model ?? DEFAULT_AUTO_REVIEW_MODEL);
-  const effect = designationEffect(j.kind, v.severity, v.verdict);
+  const claimedSeverity = j.kind === "finding"
+    ? (repo?.findings.find((b) => b.finding.data.id === j.object)?.finding.data.claimed_severity ?? null)
+    : null;
+  const effect = designationEffect(j.kind, v.severity, v.verdict, {
+    object: j.object,
+    claimedSeverity,
+    confidence: v.confidence,
+    reasoning: v.reasoning,
+  });
   const proofRelated = (j.kind === "finding" && proofRelatedRecord(ctx, j.object)) || v.proof_related;
+  // Bind the designation to the finding record the reviewer was sent (recorded at dispatch). A job dispatched before
+  // that column existed falls back to the current record.
+  const currentBundle = j.kind === "finding" ? repo?.findings.find((b) => b.finding.data.id === j.object) : undefined;
+  const findingHash = j.kind === "finding" ? (j.finding_hash ?? (currentBundle ? findingContentHash(currentBundle) : null)) : null;
   const prior = designationRow(ctx, j.object);
   const applied = tx(ctx.db, () => {
-    const updated = run(ctx.db, `UPDATE auto_review_jobs SET state = 'done', actual_micros = actual_micros + ?, updated_at = ?
-      WHERE id = ? AND state = 'dispatched' AND updated_at = ?`, cost, now, j.id, j.updated_at);
-    if (!Number(updated.changes)) return false;
-    run(ctx.db, `INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?) ON CONFLICT(object) DO UPDATE SET kind=excluded.kind, job=excluded.job, content_hash=excluded.content_hash,
-      verdict=excluded.verdict, severity=excluded.severity, confidence=excluded.confidence, duplicate_of=excluded.duplicate_of, citations=excluded.citations,
-      reasoning=excluded.reasoning, model=excluded.model, cost_micros=excluded.cost_micros, effect=excluded.effect, confirmed_by=NULL, confirmed_at=NULL, at=excluded.at,
-      proof_related=excluded.proof_related, prover_verified_by=NULL, prover_verified_at=NULL, prover_evidence=NULL`,
-      j.object, j.kind, j.id, j.content_hash, v.verdict, v.severity, v.confidence, v.duplicate_of, JSON.stringify(v.citations), v.reasoning, model, cost, effect, now, proofRelated ? 1 : 0);
+    const written = runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const updated = (yield* sql`UPDATE auto_review_jobs SET state = 'done', actual_micros = actual_micros + ${cost}, updated_at = ${now}
+          WHERE id = ${j.id} AND state = 'dispatched' AND updated_at = ${j.updated_at}`.raw) as SqlWriteResult;
+        if (!Number(updated.changes)) return false;
+        yield* upsertDesignation(sql, {
+          object: j.object,
+          kind: j.kind,
+          job: j.id,
+          content_hash: j.content_hash,
+          verdict: v.verdict,
+          severity: v.severity,
+          confidence: v.confidence,
+          duplicate_of: v.duplicate_of,
+          citations: JSON.stringify(v.citations),
+          reasoning: v.reasoning,
+          model,
+          cost_micros: cost,
+          effect,
+          at: now,
+          proof_related: proofRelated ? 1 : 0,
+          finding_hash: findingHash,
+        });
+        return true;
+      }),
+    );
+    if (!written) return false;
     appendAudit(ctx.db, {
       at: now, actor: "system:auto-review", op: "auto-review.designate", object: j.object, prior_state: prior ? prior.verdict : null, new_state: v.verdict, request_id: requestId,
-      data: { job: j.id, kind: j.kind, content_hash: j.content_hash, verdict: v.verdict, severity: v.severity, confidence: v.confidence, duplicate_of: v.duplicate_of, citations: v.citations, reasoning: v.reasoning, model, cost_micros: cost, effect, at: now, proof_related: proofRelated },
+      data: { job: j.id, kind: j.kind, content_hash: j.content_hash, verdict: v.verdict, severity: v.severity, confidence: v.confidence, duplicate_of: v.duplicate_of, citations: v.citations, reasoning: v.reasoning, model, cost_micros: cost, effect, at: now, proof_related: proofRelated, finding_hash: findingHash },
     });
     return true;
   });
-  if (!applied) return { job: j.id, ignored: true, state: get<JobRow>(ctx.db, "SELECT state FROM auto_review_jobs WHERE id = ?", j.id)?.state };
+  if (!applied) {
+    const state = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ state: string }>`SELECT state FROM auto_review_jobs WHERE id = ${j.id}`;
+        return rows[0]?.state;
+      }),
+    );
+    return { job: j.id, ignored: true, state };
+  }
   let posted = 0;
   if (ctx.autoReview?.scheduleResettle) ctx.autoReview.scheduleResettle(requestId);
   else posted = resettle(ctx, requestId);
@@ -593,12 +962,18 @@ export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: st
 export function confirmDesignation(ctx: Ctx, object: string, actor: string, reason: string, requestId: string): Record<string, unknown> {
   const d = designationRow(ctx, object);
   if (!d) throw new ApiError("invalid-input", `not-found: designation ${object}`, undefined, 404);
-  if (d.effect !== "provisional") throw new ApiError("invalid-input", `${object}: designation is not provisional`);
+  if (!rowNeedsConfirmation(d)) throw new ApiError("invalid-input", `${object}: designation is not provisional`);
   if (d.confirmed_by) return { object, confirmed: true, already: true };
   if (!reason.trim()) throw new ApiError("invalid-input", "reason is required");
   const now = iso(ctx.now());
   tx(ctx.db, () => {
-    run(ctx.db, "UPDATE designations SET confirmed_by = ?, confirmed_at = ? WHERE object = ?", actor, now, object);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE designations SET confirmed_by = ${actor}, confirmed_at = ${now} WHERE object = ${object}`;
+      }),
+    );
     appendAudit(ctx.db, { at: now, actor, op: "auto-review.confirm", object, prior_state: "provisional", new_state: "confirmed", reason: reason.slice(0, 500), request_id: requestId, data: { confirmed_by: actor, confirmed_at: now } });
   });
   return { object, confirmed: true, ledger_posted: resettle(ctx, requestId) };
@@ -624,7 +999,13 @@ export function proverVerified(ctx: Ctx, object: string, actor: string, evidence
   const now = iso(ctx.now());
   const ev = evidence.trim().slice(0, 2000);
   tx(ctx.db, () => {
-    run(ctx.db, "UPDATE designations SET prover_verified_by = ?, prover_verified_at = ?, prover_evidence = ? WHERE object = ?", actor, now, ev, object);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE designations SET prover_verified_by = ${actor}, prover_verified_at = ${now}, prover_evidence = ${ev} WHERE object = ${object}`;
+      }),
+    );
     appendAudit(ctx.db, { at: now, actor, op: "auto-review.prover-verified", object, prior_state: "advisory", new_state: "prover-verified", reason: ev.slice(0, 500), request_id: requestId, data: { by: actor, at: now, evidence: ev } });
   });
   return { object, prover_verified: true, ledger_posted: resettle(ctx, requestId) };
@@ -637,7 +1018,13 @@ export function clearDesignation(ctx: Ctx, object: string, actor: string, reason
   if (!reason.trim()) throw new ApiError("invalid-input", "reason is required");
   const now = iso(ctx.now());
   tx(ctx.db, () => {
-    run(ctx.db, "DELETE FROM designations WHERE object = ?", object);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DELETE FROM designations WHERE object = ${object}`;
+      }),
+    );
     appendAudit(ctx.db, { at: now, actor, op: "auto-review.clear", object, prior_state: d.verdict, new_state: "cleared", reason: reason.slice(0, 500), request_id: requestId });
   });
   return { object, cleared: true, ledger_posted: resettle(ctx, requestId) };
@@ -657,9 +1044,15 @@ export const failedWithoutUsage = (error: string | null): boolean => !!error && 
  * row and the retry's cost is added to it. One audit row per requeued job.
  */
 export function retryFailed(ctx: Ctx, opts: { object?: string; dryRun?: boolean }, actor: string, requestId: string): { retried: { job: string; object: string; reset_micros: number; kept_micros: number }[]; dry_run: boolean } {
-  const rows = opts.object
-    ? all<JobRow>(ctx.db, "SELECT * FROM auto_review_jobs WHERE state = 'auto-review-failed' AND object = ? ORDER BY created_at, id", opts.object)
-    : all<JobRow>(ctx.db, "SELECT * FROM auto_review_jobs WHERE state = 'auto-review-failed' ORDER BY created_at, id");
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return opts.object
+        ? yield* sql<JobRow>`SELECT * FROM auto_review_jobs WHERE state = 'auto-review-failed' AND object = ${opts.object} ORDER BY created_at, id`
+        : yield* sql<JobRow>`SELECT * FROM auto_review_jobs WHERE state = 'auto-review-failed' ORDER BY created_at, id`;
+    }),
+  );
   if (opts.object && rows.length === 0) throw new ApiError("invalid-input", `not-found: no auto-review-failed job for ${opts.object}`, undefined, 404);
   const retried = rows.map((j) => {
     const reset = failedWithoutUsage(j.error) ? j.actual_micros : 0;
@@ -670,7 +1063,13 @@ export function retryFailed(ctx: Ctx, opts: { object?: string; dryRun?: boolean 
   tx(ctx.db, () => {
     for (const [i, r] of retried.entries()) {
       const j = rows[i]!;
-      run(ctx.db, "UPDATE auto_review_jobs SET state = 'queued', reserved_micros = 0, actual_micros = ?, error = NULL, updated_at = ? WHERE id = ? AND state = 'auto-review-failed'", r.kept_micros, now, j.id);
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE auto_review_jobs SET state = 'queued', reserved_micros = 0, actual_micros = ${r.kept_micros}, error = NULL, updated_at = ${now} WHERE id = ${j.id} AND state = 'auto-review-failed'`;
+        }),
+      );
       appendAudit(ctx.db, {
         at: now, actor, op: "auto-review.retry", object: j.object, prior_state: "auto-review-failed", new_state: "queued", reason: (j.error ?? "").slice(0, 300), request_id: requestId,
         data: { job: j.id, prior_actual_micros: j.actual_micros, reset_micros: r.reset_micros, kept_micros: r.kept_micros },
@@ -686,14 +1085,23 @@ export function retryFailed(ctx: Ctx, opts: { object?: string; dryRun?: boolean 
  */
 export function autoReviewStatus(ctx: Ctx, env?: Record<string, string | undefined>): Record<string, unknown> {
   const cfg = ctx.autoReview ? { functionName: ctx.autoReview.functionName, model: ctx.autoReview.model } : env ? autoReviewEnabled(env) : null;
-  const states = all<{ state: string; n: number }>(ctx.db, "SELECT state, COUNT(*) AS n FROM auto_review_jobs GROUP BY state ORDER BY state");
+  const { states, provisional, advisory } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const states = yield* sql<{ state: string; n: number }>`SELECT state, COUNT(*) AS n FROM auto_review_jobs GROUP BY state ORDER BY state`;
+      const provisional = yield* sql<{ object: string }>`SELECT object FROM designations WHERE effect = 'provisional' AND confirmed_by IS NULL ORDER BY object`;
+      const advisory = yield* sql<{ object: string }>`SELECT object FROM designations WHERE proof_related = 1 AND prover_verified_by IS NULL ORDER BY object`;
+      return { states, provisional, advisory };
+    }),
+  );
   const s = spend(ctx);
   const l = ctx.autoReview?.limits ?? AUTO_REVIEW_LIMITS;
   return {
     enabled: !!cfg, model: cfg?.model ?? null, function_name: cfg?.functionName ?? null, jobs: Object.fromEntries(states.map((r) => [r.state, r.n])),
     spend_usd: { day: s.day_micros / M, month: s.month_micros / M }, limits_usd: l,
-    provisional: all<{ object: string }>(ctx.db, "SELECT object FROM designations WHERE effect = 'provisional' AND confirmed_by IS NULL ORDER BY object").map((r) => r.object),
-    advisory: all<{ object: string }>(ctx.db, "SELECT object FROM designations WHERE proof_related = 1 AND prover_verified_by IS NULL ORDER BY object").map((r) => r.object),
+    provisional: provisional.map((r) => r.object),
+    advisory: advisory.map((r) => r.object),
   };
 }
 
@@ -703,21 +1111,75 @@ export function autoReviewStatus(ctx: Ctx, env?: Record<string, string | undefin
 export function replayAutoReview(ctx: Ctx, e: { op: string; object: string; actor: string; data: unknown; at: string }): boolean {
   const d = (e.data ?? {}) as Record<string, unknown>;
   switch (e.op) {
-    case "auto-review.designate":
-      run(ctx.db, `INSERT OR REPLACE INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?)`, e.object, String(d.kind), String(d.job), String(d.content_hash), String(d.verdict), (d.severity as string | null) ?? null,
-        Number(d.confidence), (d.duplicate_of as string | null) ?? null, JSON.stringify(d.citations ?? []), String(d.reasoning ?? ""), String(d.model ?? ""), Number(d.cost_micros ?? 0), String(d.effect), String(d.at ?? e.at), d.proof_related === true ? 1 : 0);
-      run(ctx.db, `INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, actual_micros, day, month, created_at, updated_at) VALUES (?,?,?,?, 'done', ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET state = 'done', actual_micros = excluded.actual_micros`, String(d.job), String(d.kind), e.object, String(d.content_hash), Number(d.cost_micros ?? 0), e.at.slice(0, 10), e.at.slice(0, 7), e.at, e.at);
+    case "auto-review.designate": {
+      const job = String(d.job);
+      const kind = String(d.kind);
+      const contentHash = String(d.content_hash);
+      const costMicros = Number(d.cost_micros ?? 0);
+      const day = e.at.slice(0, 10);
+      const month = e.at.slice(0, 7);
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* upsertDesignation(sql, {
+            object: e.object,
+            kind,
+            job,
+            content_hash: contentHash,
+            verdict: String(d.verdict),
+            severity: (d.severity as string | null) ?? null,
+            confidence: Number(d.confidence),
+            duplicate_of: (d.duplicate_of as string | null) ?? null,
+            citations: JSON.stringify(d.citations ?? []),
+            reasoning: String(d.reasoning ?? ""),
+            model: String(d.model ?? ""),
+            cost_micros: costMicros,
+            effect: String(d.effect),
+            at: String(d.at ?? e.at),
+            proof_related: d.proof_related === true ? 1 : 0,
+            finding_hash: typeof d.finding_hash === "string" ? d.finding_hash : null,
+          });
+          yield* sql`INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, actual_micros, day, month, created_at, updated_at)
+            VALUES (${job}, ${kind}, ${e.object}, ${contentHash}, 'done', ${costMicros}, ${day}, ${month}, ${e.at}, ${e.at})
+            ON CONFLICT(id) DO UPDATE SET state = 'done', actual_micros = excluded.actual_micros`;
+        }),
+      );
       return true;
-    case "auto-review.confirm":
-      run(ctx.db, "UPDATE designations SET confirmed_by = ?, confirmed_at = ? WHERE object = ?", String(d.confirmed_by ?? e.actor), String(d.confirmed_at ?? e.at), e.object);
+    }
+    case "auto-review.confirm": {
+      const confirmedBy = String(d.confirmed_by ?? e.actor);
+      const confirmedAt = String(d.confirmed_at ?? e.at);
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE designations SET confirmed_by = ${confirmedBy}, confirmed_at = ${confirmedAt} WHERE object = ${e.object}`;
+        }),
+      );
       return true;
-    case "auto-review.prover-verified":
-      run(ctx.db, "UPDATE designations SET prover_verified_by = ?, prover_verified_at = ?, prover_evidence = ? WHERE object = ?", String(d.by ?? e.actor), String(d.at ?? e.at), String(d.evidence ?? ""), e.object);
+    }
+    case "auto-review.prover-verified": {
+      const verifiedBy = String(d.by ?? e.actor);
+      const verifiedAt = String(d.at ?? e.at);
+      const evidence = String(d.evidence ?? "");
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE designations SET prover_verified_by = ${verifiedBy}, prover_verified_at = ${verifiedAt}, prover_evidence = ${evidence} WHERE object = ${e.object}`;
+        }),
+      );
       return true;
+    }
     case "auto-review.clear":
-      run(ctx.db, "DELETE FROM designations WHERE object = ?", e.object);
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`DELETE FROM designations WHERE object = ${e.object}`;
+        }),
+      );
       return true;
     case "auto-review.enqueue":
     case "auto-review.dispatch":

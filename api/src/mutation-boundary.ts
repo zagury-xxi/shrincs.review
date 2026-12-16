@@ -2,18 +2,25 @@ import { LEAD_AUTO_ID } from "@shrincs/checker";
 import { Context, Deferred, Effect, Layer, Schema } from "effect";
 import { HttpServerResponse } from "effect/http";
 import { HttpApiSchema } from "effect/http-api";
+import { SqlClient } from "effect/sql";
 import { checkMaintainerFresh, checkOriginAndCsrf, type Auth, type AuthCancellation } from "./auth.ts";
 import type { Ctx } from "./context.ts";
-import { get, run, tx } from "./db.ts";
+import { tx } from "./db.ts";
 import {
   CurrentRequest, PUBLIC_BODY_LIMIT, attemptSync, finishRequest, parseJsonObject, readBody, type TaskRequest,
 } from "./http-boundary.ts";
 import type { RateLimiter } from "./ratelimit.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { taskDisplayTitle, taskRow } from "./tasks.ts";
+import { isSchnitzel } from "./throughput.ts";
 import { ApiError, iso, sha256 } from "./util.ts";
 
 const failure = (...categories: [ApiError["category"], ...ApiError["category"][]]) => Schema.Struct({
-  error: Schema.Literals(categories), reason: Schema.optionalKey(Schema.String), retry_after: Schema.optionalKey(Schema.Number),
+  error: Schema.Literals(categories),
+  reason: Schema.optionalKey(Schema.String),
+  retry_after: Schema.optionalKey(Schema.Number),
+  alternatives: Schema.optionalKey(Schema.Array(Schema.JsonObject)),
 });
 
 /** Status overrides (e.g. invalid-input on missing leases) belong to the wire protocol. */
@@ -42,7 +49,7 @@ export interface MutationEnv {
 
 /** Idempotency replays may contain a work packet cached before follow-up titles were made safe. */
 function safeReplayedLeasePacket(ctx: Ctx, path: string, body: string): string {
-  if (path !== "/api/v1/leases/next" && path !== "/api/v1/leases/claim") return body;
+  if (path !== "/api/v1/leases/next" && path !== "/api/v1/leases/claim" && path !== "/api/v1/leases/confirm") return body;
   const packet = JSON.parse(body) as { task?: { id?: unknown; title?: unknown } } | null;
   if (!packet?.task || typeof packet.task.id !== "string") return body;
   const t = taskRow(ctx, packet.task.id);
@@ -54,17 +61,39 @@ function safeReplayedLeasePacket(ctx: Ctx, path: string, body: string): string {
 type Access = "contributor" | "maintainer" | "steward";
 type Command = (auth: Auth, body: Record<string, unknown>, requestId: string, cancellation?: AuthCancellation) => Effect.Effect<unknown, ApiError>;
 
+function checkRoleAndCsrf(ctx: Ctx, c: TaskRequest, auth: Auth, access: Access) {
+  const orchestrator = auth.session.role === "orchestrator";
+  if (access === "contributor" && orchestrator) throw new ApiError("not-eligible", "contributor-role-required");
+  if (access === "maintainer" || (access === "steward" && !orchestrator)) checkMaintainerFresh(ctx, auth);
+  if (auth.viaCookie) checkOriginAndCsrf(ctx, auth, c.headers.origin, c.headers["x-csrf-token"]);
+}
+
 function authorize(env: MutationEnv, c: TaskRequest, auth: Auth, access: Access) {
   const { ctx, getRates, limiter, personLimit, nowMs } = env;
   const orchestrator = auth.session.role === "orchestrator";
+  if (access === "contributor" && orchestrator) throw new ApiError("not-eligible", "contributor-role-required");
   if (access === "maintainer" || (access === "steward" && !orchestrator)) checkMaintainerFresh(ctx, auth);
   if (auth.viaCookie) checkOriginAndCsrf(ctx, auth, c.headers.origin, c.headers["x-csrf-token"]);
   if (orchestrator) {
     const key = `orch-calls:${auth.session.id}`;
-    const used = Number(get<{ value: string }>(ctx.db, "SELECT value FROM meta WHERE key = ?", key)?.value ?? 0);
+    const used = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ value: string }>`SELECT value FROM meta WHERE key = ${key}`;
+        return Number(rows[0]?.value ?? 0);
+      }),
+    );
     if (used >= (getRates().orchestrator_mutations_per_run ?? 100)) throw new ApiError("rate-limited", "orchestrator-run-cap", 3600);
-    run(ctx.db, "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", key, String(used + 1));
-  } else {
+    const nextUsed = String(used + 1);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT OR REPLACE INTO meta (key, value) VALUES (${key}, ${nextUsed})`;
+      }),
+    );
+  } else if (!isSchnitzel(auth.person, ctx)) {
     const perMin = personLimit(auth.person, "contributor_mutations_per_minute", getRates().contributor_mutations_per_minute ?? 30);
     limiter.take(`mut:${auth.person}`, perMin, perMin / 60_000, nowMs(), "contributor-mutations");
   }
@@ -79,9 +108,10 @@ function makeMutations(env: MutationEnv) {
     const auth = yield* attemptSync(() => env.requireAuth(c));
     const raw = yield* readBody(c, PUBLIC_BODY_LIMIT);
     const body = yield* parseJsonObject(raw);
-    yield* attemptSync(() => authorize(env, c, auth, access));
+    yield* attemptSync(() => checkRoleAndCsrf(ctx, c, auth, access));
     const key = c.headers["idempotency-key"];
     if (!key || key.length < 8 || key.length > 200) {
+      yield* attemptSync(() => authorize(env, c, auth, access));
       return yield* Effect.fail(new ApiError("invalid-input", "Idempotency-Key header required (8-200 chars)"));
     }
     const identity = auth.session.role === "orchestrator" ? `run:${auth.session.id}` : `u${auth.person}`;
@@ -100,13 +130,44 @@ function makeMutations(env: MutationEnv) {
       });
     }
     const windowStart = iso(new Date(nowMs() - (getRates().idempotency_window_hours ?? 24) * 3_600_000));
+    const cached = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ input_hash: string; status: number; body: string; at: string }>`SELECT * FROM idempotency WHERE identity = ${identity} AND key = ${key}`;
+        const r = rows[0];
+        return r && r.at >= windowStart ? r : null;
+      }),
+    );
+    if (cached) {
+      if (cached.input_hash !== inputHash) return yield* Effect.fail(new ApiError("idempotency-conflict"));
+      if (cached.status === 503) return yield* Effect.fail(new ApiError("unavailable", "mutation-outcome-unknown"));
+      return HttpServerResponse.raw(safeReplayedLeasePacket(ctx, c.path, cached.body), {
+        status: cached.status, contentType: "application/json", headers: { "Idempotent-Replayed": "true" },
+      });
+    }
+    yield* attemptSync(() => authorize(env, c, auth, access));
     // Hono can replay the 503 on rollback. Only this request can replace its reservation.
     const pending = JSON.stringify({ error: "unavailable", reason: "mutation-outcome-unknown", request_id: c.requestId });
     // Fence other connections and restarts before the first provider call.
     const prev = tx(ctx.db, () => {
-      const row = get<{ input_hash: string; status: number; body: string; at: string }>(ctx.db, "SELECT * FROM idempotency WHERE identity = ? AND key = ?", identity, key);
+      const row = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ input_hash: string; status: number; body: string; at: string }>`SELECT * FROM idempotency WHERE identity = ${identity} AND key = ${key}`;
+          return rows[0];
+        }),
+      );
       if (row && row.at >= windowStart) return row;
-      run(ctx.db, "INSERT OR REPLACE INTO idempotency (identity, key, input_hash, status, body, at) VALUES (?,?,?,503,?,?)", identity, key, inputHash, pending, iso(ctx.now()));
+      const nowIso = iso(ctx.now());
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT OR REPLACE INTO idempotency (identity, key, input_hash, status, body, at) VALUES (${identity}, ${key}, ${inputHash}, 503, ${pending}, ${nowIso})`;
+        }),
+      );
       return null;
     });
     if (prev) {
@@ -125,9 +186,26 @@ function makeMutations(env: MutationEnv) {
       let text: string;
       if (result._tag === "Failure") {
         const e = result.failure;
-        if (e.category === "rate-limited" || e.category === "unauthenticated" || e.httpStatus >= 500) {
-          run(ctx.db, "DELETE FROM idempotency WHERE identity = ? AND key = ? AND status = 503 AND body = ?", identity, key, pending);
+        const committed = e.httpStatus >= 500 && runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM audit WHERE request_id = ${c.requestId} LIMIT 1`;
+            return rows.length > 0;
+          }),
+        );
+        if (e.category === "rate-limited" || e.category === "unauthenticated" || (e.httpStatus >= 500 && !committed)) {
+          runSqlSync(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`DELETE FROM idempotency WHERE identity = ${identity} AND key = ${key} AND status = 503 AND body = ${pending}`;
+            }),
+          );
           return yield* Effect.fail(e);
+        }
+        if (committed) {
+          return yield* Effect.fail(new ApiError("unavailable", "mutation-outcome-unknown"));
         }
         status = e.httpStatus;
         if (e.retryAfter !== undefined) headers["Retry-After"] = String(e.retryAfter);
@@ -135,7 +213,14 @@ function makeMutations(env: MutationEnv) {
       } else {
         text = JSON.stringify(result.success);
       }
-      run(ctx.db, "UPDATE idempotency SET status = ?, body = ?, at = ? WHERE identity = ? AND key = ? AND status = 503 AND body = ?", status, text, iso(ctx.now()), identity, key, pending);
+      const completedAt = iso(ctx.now());
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE idempotency SET status = ${status}, body = ${text}, at = ${completedAt} WHERE identity = ${identity} AND key = ${key} AND status = 503 AND body = ${pending}`;
+        }),
+      );
       return { text, status, headers };
     }).pipe(
       Effect.onExit((exit) => Effect.sync(() => {

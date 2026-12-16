@@ -34,8 +34,11 @@ export interface SweeperGithubPort {
   listPulls(q: { state: "open"; per_page: number; page: number }): Promise<SweepPull[]>;
   /** GET /repos/{o}/{r}/pulls/{n} (mergeability only). */
   getPull(n: number): Promise<{ mergeable: boolean | null; mergeable_state: string }>;
-  /** GET /repos/{o}/{r}/commits/{ref}/check-runs?check_name= */
-  listCheckRunsForRef(ref: string, q: { check_name: string }): Promise<SweepCheckRun[]>;
+  /**
+   * GET /repos/{o}/{r}/commits/{ref}/check-runs?check_name=&filter=all&per_page=&page= : every run of the check on
+   * the commit, not only the latest (the gate posts a new run on each re-evaluation; staleness counts from the first).
+   */
+  listCheckRunsForRef(ref: string, q: { check_name: string; per_page: number; page: number }): Promise<SweepCheckRun[]>;
   /** POST /repos/{o}/{r}/issues/{n}/labels */
   addLabels(n: number, labels: string[]): Promise<void>;
   /** DELETE /repos/{o}/{r}/issues/{n}/labels/{name} */
@@ -60,6 +63,8 @@ export interface SweeperState {
   /** PR number → ISO time the merge conflict was first seen (kept across days). */
   conflict_since: Record<string, string>;
   main_sha?: string;
+  /** ISO timestamp when the latest PR pass completed (recorded when `resweepIntervalMinutes` is configured). */
+  completed_at?: string;
 }
 
 export interface SweeperConfig {
@@ -72,6 +77,8 @@ export interface SweeperConfig {
   pageSize: number;
   /** GitHub calls per invocation (REQ-732 "sized to finish well inside the time limit"). */
   maxApiCalls: number;
+  /** Optional cooldown in minutes after which a completed day's sweep starts another open-PR pass. */
+  resweepIntervalMinutes?: number;
 }
 
 export interface SweeperDeps {

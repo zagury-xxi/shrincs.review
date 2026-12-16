@@ -11,8 +11,9 @@ import { effectiveTier, isConflicted, limitsKey, publicPerson, refreshTier, requ
 import { AGENT, REAL_ROOT, makeEnv } from "./helpers.ts";
 
 describe("task API on the real repo", () => {
+  const env = makeEnv({ root: REAL_ROOT });
+
   it("imports the Day-1 seed pack with ≥200 slots and publishes the protocol hash", async () => {
-    const env = makeEnv({ root: REAL_ROOT });
     const t = (await (await env.req("GET", "/api/v1/tasks")).json()) as { tasks: { id: string; slots: number; kind: string }[] };
     const seed = t.tasks.filter((x) => /^TASK-\d{6}$/.test(x.id));
     expect(seed.length).toBeGreaterThanOrEqual(100);
@@ -20,7 +21,7 @@ describe("task API on the real repo", () => {
     const status = (await (await env.req("GET", "/api/v1/status")).json()) as { protocol: { version: string; sha256: string } };
     const sha = createHash("sha256").update(readFileSync(join(REAL_ROOT, "protocol", "protocol.txt"))).digest("hex");
     expect(status.protocol.sha256).toBe(sha);
-    expect(status.protocol.version).toBe("0.3.4");
+    expect(status.protocol.version).toBe("0.3.9");
     // Released older versions stay reachable byte-for-byte (REQ-504).
     const old = (await (await env.req("GET", "/api/v1/protocol/0.1.0")).json()) as { version: string; sha256: string };
     expect(old.version).toBe("0.1.0");
@@ -53,7 +54,7 @@ describe("task API on the real repo", () => {
     const signed = existsSync(curSig) && minisignVerifyKeyring(curBytes, readFileSync(curSig, "utf8"), minisignKeys, protocolDate(curBytes.toString("utf8"))).ok;
     expect(cur.minisign_signature !== null).toBe(signed);
     expect(status.protocol.minisign_signed).toBe(signed);
-    expect(status.protocol.last_signed_version).toBe(signed ? cur.version : "0.3.3");
+    expect(status.protocol.last_signed_version).toBe(signed ? cur.version : "0.3.8");
     // Without a key nothing can be verified, so nothing is claimed.
     const nokey = protocolEnv();
     expect(((await (await nokey.req("GET", "/api/v1/protocol/0.2.0")).json()) as { minisign_signature: string | null }).minisign_signature).toBeNull();
@@ -61,7 +62,6 @@ describe("task API on the real repo", () => {
   });
 
   it("a T1 newcomer gets a general-track seed task with an enveloped work packet", async () => {
-    const env = makeEnv({ root: REAL_ROOT });
     const tok = await env.signIn(5001, "newcomer");
     setControl(env.ctx, "tier:5001", { tier: "T1" }, "test", "u1");
     refreshTier(env.ctx, 5001);
@@ -76,7 +76,6 @@ describe("task API on the real repo", () => {
 
   // Owner decision 2026-12-12 (ADR 0010 update): the roster in governance/maintainers.yaml has three members.
   it("the three roster maintainers get the maintainer role, rank T3 with the M limits, and count as maintainer approvers; an author is involved", async () => {
-    const env = makeEnv({ root: REAL_ROOT });
     expect(env.ctx.governance.maintainers.map((m) => [m.id, m.login, m.granted_by])).toEqual([
       [6456095, "Rob1Ham", "owner (C20, initial roster)"], [3104223, "portlandhodl", "Rob1Ham"], [86306035, "nhamilton1", "Rob1Ham"],
     ]);

@@ -3,15 +3,35 @@ import { describe, expect, it } from "vitest";
 import { acceptanceInstant, nodeAcceptedAt } from "../src/derive.ts";
 import type { Designation } from "../src/auto-review.ts";
 import type { CommonFrontMatter, GraveyardFrontMatter, RecordFile, RepoContent, ReviewFrontMatter } from "../src/model.ts";
-import { OBJECT_POINT_EVENTS, OBJECT_REVIEW_MATCHED_EVENT, acceptedObjects, objectPoints as allObjectPoints, type PointsPolicy } from "../src/points.ts";
+import { OBJECT_POINT_EVENTS, OBJECT_REVIEW_MATCHED_EVENT, OBJECT_REVIEW_MISMATCHED_EVENT, acceptedObjects, objectPoints as allObjectPoints, type PointsPolicy } from "../src/points.ts";
 import { common, conRec, ctx, decisionRec, emptyRepo, policy, rec, reviewRec, spcRec } from "./fixtures.ts";
 
-// The cap tests were sized for a 10-point daily cap; they keep checking the mechanism with that number (the value in
-// force is 5000 since ADR 0037, pinned in points.test.ts).
-const pp = { ...(policy.points as unknown as PointsPolicy), graph_daily_cap: 1000 };
+// Mechanism fixture sized for the classic flat numbers (50/20 graph, 1000 daily cap, 100 null-result, 500/1000 vectors/adapter).
+// The live points-8 mission multipliers, decay, breadth and fact-checking penalties are tested in points-overhaul.test.ts.
+const pp: PointsPolicy = {
+  ...(policy.points as unknown as PointsPolicy),
+  graph_node: 50,
+  graph_link: 20,
+  graph_daily_cap: 1000,
+  null_result_accepted: 100,
+  null_result_daily_cap: undefined,
+  null_result_target_decay: undefined,
+  failed_refutation_accepted: 200,
+  failed_refutation_daily_cap: undefined,
+  deliverable_daily_cap: undefined,
+  deliverable_range: [300, 4000],
+  vectors_by_outcome: 500,
+  adapter_by_outcome: 1000,
+  explainer_module: 800,
+  mission_multipliers: undefined,
+  breadth_bonus: undefined,
+  object_rejected_penalty: undefined,
+  review_mismatched_object: undefined,
+};
 const sum = (xs: { centipoints: number }[]) => xs.reduce((a, b) => a + b.centipoints, 0);
-/** Graph and deliverable entries only: matched object reviews (same function) are tested in object-review-points.test.ts. */
-const objectPoints = (...args: Parameters<typeof allObjectPoints>) => allObjectPoints(...args).filter((e) => e.event !== OBJECT_REVIEW_MATCHED_EVENT);
+/** Graph and deliverable entries only: matched/mismatched object reviews are tested in object-review-points.test.ts & points-overhaul.test.ts. */
+const objectPoints = (...args: Parameters<typeof allObjectPoints>) =>
+  allObjectPoints(...args).filter((e) => e.event !== OBJECT_REVIEW_MATCHED_EVENT && e.event !== OBJECT_REVIEW_MISMATCHED_EVENT);
 const of = (xs: { person: number; event: string; subject: string; centipoints: number }[]) => xs.map((x) => [x.person, x.event, x.subject, x.centipoints]);
 
 let seq = 0;
@@ -210,11 +230,71 @@ describe("deliverables (REQ-908)", () => {
   });
   it("names every event it can emit in OBJECT_POINT_EVENTS", () => {
     const repo = emptyRepo({
-      nodes: [conRec("a"), node("crosstest/vectors/TVS-000001.md", "TVS-000001", "test-vector-set"), node("crosstest/adapters/ADP-x/ADP-x.md", "ADP-x", "adapter"), node("explainer/modules/EXP-01-a.md", "EXP-01-a", "explainer")],
+      nodes: [
+        conRec("a"),
+        node("graph/code/COD-flockroot-a.md", "COD-flockroot-a", "code-location"),
+        conRec("bad"),
+        node("proofs/registry/PRF-000001.md", "PRF-000001", "proof"),
+        node("crosstest/vectors/TVS-000001.md", "TVS-000001", "test-vector-set"),
+        node("crosstest/adapters/ADP-impl-flockroot/ADP-impl-flockroot.md", "ADP-impl-flockroot", "adapter"),
+        node("explainer/modules/EXP-01-a.md", "EXP-01-a", "explainer"),
+        node("web/digests/DIG-000001.md", "DIG-000001", "web-digest"),
+        node("web/topics/TOP-core-protocol-a.md", "TOP-core-protocol-a", "web-topic"),
+      ],
       graveyard: [grv("GRV-000001", "null-result"), grv("GRV-000002", "failed-refutation")],
+      governance: {
+        maintainers: [{ id: 6456095, login: "Rob1Ham", since: "2026-12-10", reason: "owner", granted_by: "owner" }],
+        badges: [], exceptions: [], conflicts: [],
+        bug_credits: [{ issue: 101, reporter: 42, kind: "bug", severity: "major", reason: "fixed API bug", granted_by: "Rob1Ham", granted_at: "2026-12-14" }],
+      },
     });
-    repo.reviews = [...repo.nodes, ...repo.graveyard].flatMap((n) => two(String(n.data.id)));
-    const events = new Set(allObjectPoints(repo, ctx(), pp, { pointsLocked: () => 300 }).map((e) => e.event));
+    const acceptedNodes = repo.nodes.filter((n) => n.data.id !== "CON-bad");
+    repo.reviews = [
+      ...acceptedNodes.flatMap((n) => two(String(n.data.id))),
+      ...repo.graveyard.flatMap((n) => two(String(n.data.id))),
+      objReview("CON-bad", 8, "invalid"),
+      objReview("CON-bad", 9, "invalid"),
+      objReview("CON-bad", 10, "valid"),
+    ];
+    const realPp = policy.points as unknown as PointsPolicy;
+    const desCtx = withDesignations({ "PRF-000001": valid("2026-12-01T10:00:00.000Z", { prover_verified: true }) });
+    const events = new Set(allObjectPoints(repo, desCtx, realPp, { pointsLocked: () => 400 }).map((e) => e.event));
     expect([...events].sort()).toEqual([...OBJECT_POINT_EVENTS].sort());
+  });
+
+  it("settles proof-accepted for REQ-908 accepted PRF-* proofs (issue #36048)", () => {
+    const prf = node("proofs/registry/PRF-000001.md", "PRF-000001", "proof", { authors: [10, 11] });
+    const des = withDesignations({ "PRF-000001": valid("2026-12-02T10:00:00.000Z", { prover_verified: true }) });
+
+    // Reviews alone without prover_verified or decision earn nothing; prover_verified with <2 reviews earns nothing.
+    expect(objectPoints(emptyRepo({ nodes: [prf], reviews: two("PRF-000001") }), ctx(), pp, { pointsLocked: () => 1200 })).toEqual([]);
+    expect(objectPoints(emptyRepo({ nodes: [prf], reviews: [objReview("PRF-000001", 8)] }), des, pp, { pointsLocked: () => 1200 })).toEqual([]);
+
+    // prover_verified + statement_check_quorum (2) pays locked points split across authors.
+    const lockedPaid = objectPoints(emptyRepo({ nodes: [prf], reviews: two("PRF-000001", "2026-12-03") }), des, pp, { pointsLocked: () => 1200 });
+    expect(of(lockedPaid)).toEqual([
+      [10, "proof-accepted", "PRF-000001", 600],
+      [11, "proof-accepted", "PRF-000001", 600],
+    ]);
+
+    // Without a lock (by-outcome), pays deliverable_range[0] (300 in pp) split across authors.
+    const unlockedPaid = objectPoints(emptyRepo({ nodes: [prf], reviews: two("PRF-000001", "2026-12-03") }), des, pp, { pointsLocked: () => null });
+    expect(of(unlockedPaid)).toEqual([
+      [10, "proof-accepted", "PRF-000001", 150],
+      [11, "proof-accepted", "PRF-000001", 150],
+    ]);
+
+    // Accepting maintainer decision pays even without prover_verified designation; rejected decision blocks payout.
+    const acceptedDec = decisionRec("PRF-000001", { outcome: "accepted", created: "2026-12-04" });
+    expect(of(objectPoints(emptyRepo({ nodes: [prf], decisions: [acceptedDec] }), ctx(), pp, { pointsLocked: () => 800 }))).toEqual([
+      [10, "proof-accepted", "PRF-000001", 400],
+      [11, "proof-accepted", "PRF-000001", 400],
+    ]);
+    const rejectedDec = decisionRec("PRF-000001", { outcome: "rejected", created: "2026-12-04" });
+    expect(objectPoints(emptyRepo({ nodes: [prf], reviews: two("PRF-000001"), decisions: [rejectedDec] }), des, pp, { pointsLocked: () => 800 })).toEqual([]);
+
+    // Deprecated proof earns nothing.
+    const depPrf = node("proofs/registry/PRF-000002.md", "PRF-000002", "proof", { deprecated: true });
+    expect(objectPoints(emptyRepo({ nodes: [depPrf], decisions: [decisionRec("PRF-000002", { outcome: "accepted" })] }), ctx(), pp, { pointsLocked: () => 800 })).toEqual([]);
   });
 });

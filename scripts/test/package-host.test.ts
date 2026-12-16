@@ -1,7 +1,7 @@
 // `bun run package` host half: pin verification, tar format, and a full host build (with stand-in binaries) whose
 // bundled API serves /healthz from the extracted release.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -12,7 +12,10 @@ import { sha256Hex, sha512B64 } from "../package/util.ts";
 
 const repoRoot = resolve(import.meta.dirname, "../..");
 const tmp = mkdtempSync(join(tmpdir(), "pkg-host-test-"));
-afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+// The directory holds a packed and an extracted copy of the repository's content, which grows every day. Removing
+// it took more than the default 10 s hook limit on a loaded CI runner on 2026-12-14 and failed the whole file after
+// every test in it had passed (issue 17679). Same limit as a test (vitest.config.ts).
+afterAll(() => rmSync(tmp, { recursive: true, force: true }), 120_000);
 
 const fakeBun = Buffer.from("#!/bin/sh\necho fake bun\n");
 const fakeBunTgz = createTarGz([{ name: "package/bin/bun", data: fakeBun, mode: 0o755 }, { name: "package/package.json", data: Buffer.from("{}") }]);
@@ -84,12 +87,33 @@ describe("host release", () => {
   });
 
   it("builds a verifiable tarball whose bundled API serves /healthz", async ({ task }) => {
+    // Build against a compact git checkout seeded with tests/fixtures/content rather than packing, extracting and
+    // importing all 50k+ live repository records in a unit test.
+    const fixtureRepo = join(tmp, "fixture-repo");
+    mkdirSync(fixtureRepo, { recursive: true });
+    for (const rel of ["AGENTS.md", "package.json", "tsconfig.base.json", "api", "checker", "config", "policy", "protocol"]) {
+      cpSync(join(repoRoot, rel), join(fixtureRepo, rel), { recursive: true });
+    }
+    mkdirSync(join(fixtureRepo, "infra"), { recursive: true });
+    cpSync(join(repoRoot, "infra", "host"), join(fixtureRepo, "infra", "host"), { recursive: true });
+    const fixtureContent = join(repoRoot, "tests", "fixtures", "content");
+    for (const rel of ["baseline", "governance", "tasks", "findings", "reviews", "decisions", "leads", "graveyard", "graph", "people", "notices"]) {
+      if (existsSync(join(fixtureContent, rel))) {
+        cpSync(join(fixtureContent, rel), join(fixtureRepo, rel), { recursive: true });
+      }
+    }
+    const gitEnv = { PATH: process.env.PATH ?? "", HOME: tmp, GIT_CONFIG_GLOBAL: "/dev/null" };
+    expect(spawnSync("git", ["init", "-q"], { cwd: fixtureRepo, env: gitEnv }).status).toBe(0);
+    expect(spawnSync("git", ["add", "."], { cwd: fixtureRepo, env: gitEnv }).status).toBe(0);
+    expect(spawnSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "fixture"], { cwd: fixtureRepo, env: gitEnv }).status).toBe(0);
+    symlinkSync(join(repoRoot, "node_modules"), join(fixtureRepo, "node_modules"));
+
     const bunTgz = join(tmp, "bun.tgz");
     const ls = join(tmp, "ls.tgz");
     await import("node:fs").then((fs) => { fs.writeFileSync(bunTgz, fakeBunTgz); fs.writeFileSync(ls, fakeLsTgz); });
-    await expect(packageHost({ repoRoot, outDir: join(tmp, "refused"), version: "t1", pins: pins(), bunTgz, log: () => {} })).rejects.toThrow(/REFUSING: no Litestream/);
+    await expect(packageHost({ repoRoot: fixtureRepo, outDir: join(tmp, "refused"), version: "t1", pins: pins(), bunTgz, log: () => {} })).rejects.toThrow(/REFUSING: no Litestream/);
     const out = join(tmp, "api-host");
-    const m = await packageHost({ repoRoot, outDir: out, version: "t1", pins: pins(), bunTgz, litestream: ls, log: () => {} });
+    const m = await packageHost({ repoRoot: fixtureRepo, outDir: out, version: "t1", pins: pins(), bunTgz, litestream: ls, log: () => {} });
     expect(m.artifact).toBe("api-host-t1.tar.gz");
     const tgz = readFileSync(join(out, m.artifact));
     expect(sha256Hex(tgz)).toBe(m.sha256);
@@ -106,8 +130,9 @@ describe("host release", () => {
       expect(existsSync(join(rel, p)), p).toBe(true);
     }
     expect(existsSync(join(rel, "host/src"))).toBe(false);
-    const sums = spawnSync("sha256sum", ["--strict", "-c", "SHA256SUMS"], { cwd: rel, encoding: "utf8" });
-    expect(sums.status, sums.stderr + sums.stdout).toBe(0);
+    // Match install.sh: per-file success lines can exceed spawnSync's output buffer.
+    const sums = spawnSync("sha256sum", ["--quiet", "--strict", "-c", "SHA256SUMS"], { cwd: rel, encoding: "utf8" });
+    expect(sums.status, sums.error?.message ?? sums.stderr + sums.stdout).toBe(0);
     expect(spawnSync("test", ["-x", join(rel, "host/install.sh")]).status).toBe(0);
     expect(spawnSync("test", ["-x", join(rel, "bin/bun")]).status).toBe(0);
     expect(JSON.parse(readFileSync(join(rel, "release.json"), "utf8"))).toMatchObject({ version: "t1", bun: "1.4.5" });

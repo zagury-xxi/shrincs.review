@@ -1,9 +1,13 @@
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
 import { describe, expect, it } from "vitest";
 import { loadGovernance } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { BudgetExhaustedError } from "../lib/github.ts";
-import { CHECK_NAME, RECHECK_DEADLINE_MS, RECHECK_MAX, authorChecks, formLeaseId, handleHygiene, parsePrForm, type GithubPort, type HygieneDeps, type PrDetails, type TaskApiPort } from "../hygiene/handler.ts";
+import { BudgetExhaustedError, GitHubError } from "../lib/github.ts";
+import { CHECK_NAME, RECHECK_DEADLINE_MS, RECHECK_MAX, authorChecks, formLeaseId, handleHygiene, handleHygieneEffect, parsePrForm, type GithubPort, type HygieneDeps, type PrDetails, type TaskApiPort } from "../hygiene/handler.ts";
 import { normalize, routesFor, sideRoutesFor } from "../webhook-ingest/core.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
@@ -219,6 +223,17 @@ describe("hygiene handler", () => {
     await handleHygiene({ kind: "merge_group.checks_requested", delivery: "d2", repo: null, sender: { id: null, login: null }, merge_group: { head_sha: "e".repeat(40), head_ref: "gh-readonly-queue/main/pr-5" } }, deps);
     expect(calls.checks).toEqual([expect.objectContaining({ head_sha: "e".repeat(40), conclusion: "success" })]);
   });
+  it("fails the merge group, and only the merge group, when it was built from an older head (issues 13838, 13912)", async () => {
+    const asked: [number, string][] = [];
+    const { deps, calls } = fake({ gh: { queueHeadChanged: async (n, sha) => (asked.push([n, sha]), true) } });
+    await handleHygiene({ kind: "merge_group.checks_requested", delivery: "d2", repo: null, sender: { id: null, login: null }, merge_group: { head_sha: "e".repeat(40), head_ref: "gh-readonly-queue/main/pr-5" } }, deps);
+    expect(calls.checks).toEqual([expect.objectContaining({ head_sha: "e".repeat(40), conclusion: "failure", output: expect.objectContaining({ summary: expect.stringContaining("pr 5: queue-head-changed") }) })]);
+    expect(asked).toEqual([[5, "e".repeat(40)]]);
+    expect(calls.closed).toEqual([]);
+    await handleHygiene(ev(), deps);
+    expect(calls.checks[1]).toMatchObject({ head_sha: "b".repeat(40), conclusion: "success" });
+    expect(asked).toHaveLength(1);
+  });
   it("fails closed when the merge group cannot be resolved to any PR", async () => {
     const { deps, calls } = fake({ gh: { prsForMergeGroup: async () => [] } });
     await handleHygiene({ kind: "merge_group.checks_requested", delivery: "d2", repo: null, sender: { id: null, login: null }, merge_group: { head_sha: "e".repeat(40), head_ref: "unknown" } }, deps);
@@ -412,6 +427,13 @@ describe("hygiene re-evaluates on review events", () => {
     expect(await run(42, 3104223)).toBe(false); // a contributor's platform PR, approved by a new maintainer
   });
 
+  it("fails closed: when the approvers lookup fails (e.g. the people read), no approval counts", async () => {
+    const { deps, calls } = platformPr(true);
+    deps.api.approvers = async () => { throw new Error("people snapshot unavailable"); };
+    expect((await handleHygiene(review("submitted", "approved"), deps)).evaluated).toEqual([5]);
+    expect(reasons(calls.checks[0])).toContain("platform-approval-required");
+  });
+
   it("dismissing the approval re-evaluates too (the reason comes back)", async () => {
     const { deps, calls } = platformPr(false);
     await handleHygiene(review("dismissed", "dismissed"), deps);
@@ -602,14 +624,73 @@ describe("an object review in its template's form passes the gate (issue 754)", 
 // author's reservations leaves the check off.
 describe("hygiene passes the reserved IDs to the gate (issue 1166)", () => {
   const output = (c: unknown) => (c as { output: { summary: string } }).output.summary;
-  it("fails a finding PR whose FND is reserved to neither the lease nor the author, without closing it", async () => {
-    const { deps, calls } = fake({ api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000011"], holder_reserved_ids: ["FND-000012"] }) } });
+  it("keeps open a finding PR whose FND is reserved to neither the lease nor the author, posting in-place feedback without gh pr reopen", async () => {
+    const comments: [number, string][] = [];
+    const { deps, calls } = fake({
+      api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000011"], holder_reserved_ids: ["FND-000012"] }) },
+      gh: { commentOnPr: async (n, body) => void comments.push([n, body]) },
+    });
     // The API's finding check is by branch ID; here it is told the branch ID is fine, so only the record check fails.
     await handleHygiene(ev(), deps);
     expect(calls.checks[0]).toMatchObject({ conclusion: "failure" });
     expect(output(calls.checks[0])).toContain("reasons: id-not-reserved");
     expect(output(calls.checks[0])).toContain('- gate.id-not-reserved "findings/FND-000010/finding.md"');
     expect(calls.closed).toEqual([]);
+    expect(comments).toHaveLength(1);
+    expect(comments[0]![1]).toContain("remains open");
+    expect(comments[0]![1]).not.toContain("gh pr reopen");
+    expect(comments[0]![1]).toContain("Lease preserved:");
+  });
+  it("auto-closes on unfixable branch/lease failures and tells the author to open a new PR instead of gh pr reopen", async () => {
+    const comments: [number, string][] = [];
+    const { deps, calls } = fake({
+      pr: { head_ref: "patch-1" },
+      gh: { commentOnPr: async (n, body) => void comments.push([n, body]) },
+    });
+    await handleHygiene(ev(), deps);
+    expect(calls.closed).toEqual([[5, "naming"]]);
+    expect(comments).toHaveLength(1);
+    expect(comments[0]![1]).toContain("open a new pull request");
+    expect(comments[0]![1]).not.toContain("gh pr reopen");
+  });
+  it("does not slam-close on pull_request.reopened", async () => {
+    const comments: [number, string][] = [];
+    const { deps, calls } = fake({
+      api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000011"], holder_reserved_ids: ["FND-000012"] }) },
+      gh: { commentOnPr: async (n, body) => void comments.push([n, body]) },
+    });
+    await handleHygiene(ev("pull_request.reopened"), deps);
+    expect(calls.checks[0]).toMatchObject({ conclusion: "failure" });
+    expect(calls.closed).toEqual([]);
+    expect(comments).toEqual([]);
+  });
+  it("keeps open and comments when a GitHub Actions record-pr validation run fails on an open contributor PR", async () => {
+    const comments: [number, string][] = [];
+    const { deps, calls } = fake({
+      pr: { state: "open" },
+      gh: { commentOnPr: async (n, body) => void comments.push([n, body]) },
+    });
+    const checkEv: NormalizedEvent = {
+      kind: "check_run.completed",
+      delivery: "d-rec-fail",
+      repo: "example/repo",
+      sender: { id: 1, login: "github-actions[bot]" },
+      check: {
+        name: "record-pr",
+        head_sha: "b".repeat(40),
+        status: "completed",
+        conclusion: "failure",
+        app_slug: "github-actions",
+        external_id: null,
+        pull_requests: [5],
+      },
+    };
+    const r = await handleHygiene(checkEv, deps);
+    expect(r.closed).toEqual([]);
+    expect(calls.closed).toEqual([]);
+    expect(comments).toHaveLength(1);
+    expect(comments[0]![1]).toContain("remains open");
+    expect(comments[0]![1]).not.toContain("gh pr reopen");
   });
   it("passes when the ID is among the author's reservations, and skips the check on an older API", async () => {
     const own = fake({ api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: [], holder_reserved_ids: ["FND-000010"] }) } });
@@ -618,6 +699,107 @@ describe("hygiene passes the reserved IDs to the gate (issue 1166)", () => {
     const older = fake({ api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: [] }) } });
     await handleHygiene(ev(), older.deps);
     expect(older.calls.checks[0]).toMatchObject({ conclusion: "success" });
+  });
+});
+
+describe("hygiene fetches author-held ID reservations on proposal PRs (issue #36053)", () => {
+  const output = (c: unknown) => (c as { output: { summary: string } }).output.summary;
+  const proposalPr = (heldIds: TaskApiPort["heldIds"]) => {
+    const asked: number[] = [];
+    const f = fake({
+      pr: {
+        head_ref: "p/new-task",
+        title: "proposal: add a task",
+        body: "Proposal body\n\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n",
+      },
+      gh: {
+        listCommits: async () => [{ sha: "c".repeat(40), message: "proposal: add a task\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+        listFiles: async () => [{ path: "tasks/TASK-000200.md", status: "added", bytes: 400 }],
+        readFile: async (_sha, path) => (path === "tasks/TASK-000200.md" ? "---\nid: TASK-000200\ntype: task\n---\nbody\n" : undefined),
+        listApprovals: async () => [{ user_id: 99 }],
+        isMaintainer: async (id) => id === 99,
+      },
+      api: {
+        approvers: async () => [{ user_id: 99, tier: "T3", involved: false }],
+        heldIds: heldIds
+          ? async (holder) => {
+              asked.push(holder);
+              return heldIds(holder);
+            }
+          : undefined,
+      },
+    });
+    return { ...f, asked };
+  };
+
+  it("fails with id-not-reserved (without closing) when TASK ID is not held by the author", async () => {
+    const { deps, calls, asked } = proposalPr(async (holder) => ({ holder, reserved_ids: ["TASK-000199"] }));
+    await handleHygiene(ev(), deps);
+    expect(asked).toEqual([42]);
+    expect(calls.checks[0]).toMatchObject({ conclusion: "failure" });
+    expect(output(calls.checks[0])).toContain("reasons: id-not-reserved");
+    expect(output(calls.checks[0])).toContain('- gate.id-not-reserved "tasks/TASK-000200.md"');
+    expect(calls.closed).toEqual([]);
+  });
+
+  it("passes when the author holds the reserved TASK ID", async () => {
+    const { deps, calls, asked } = proposalPr(async (holder) => ({ holder, reserved_ids: ["TASK-000200"] }));
+    await handleHygiene(ev(), deps);
+    expect(asked).toEqual([42]);
+    expect(calls.checks[0]).toMatchObject({ conclusion: "success" });
+    expect(calls.closed).toEqual([]);
+  });
+
+  it("skips cleanly on 404 (older API) and marks lease-unverified on transient outage", async () => {
+    const older = proposalPr(async () => {
+      const err = Object.assign(new Error("not found"), { status: 404 });
+      throw err;
+    });
+    await handleHygiene(ev(), older.deps);
+    expect(older.calls.checks[0]).toMatchObject({ conclusion: "success" });
+    expect(older.calls.labels[0]).not.toMatchObject({ add: expect.arrayContaining(["hygiene:lease-unverified"]) });
+
+    const outage = proposalPr(async () => {
+      throw new Error("timeout");
+    });
+    await handleHygiene(ev(), outage.deps);
+    expect(outage.calls.closed).toEqual([]);
+    expect(outage.calls.labels[0]).toMatchObject({ add: expect.arrayContaining(["hygiene:lease-unverified"]) });
+  });
+});
+
+describe("what the Task API hears about a PR's checks (issues 4539, 16785, 17658)", () => {
+  const review = (): NormalizedEvent => ({
+    kind: "pull_request_review.submitted", delivery: "d-rev", repo: "example/repo", sender: { id: 77, login: "rev" },
+    review: { pr: 5, state: "approved", user_id: 77, commit_id: "b".repeat(40) },
+  });
+
+  it("posts nothing when the PR read for this run is no longer open", async () => {
+    for (const state of ["closed", "merged"]) {
+      const { deps, calls } = fake({ pr: { state } });
+      await handleHygiene(ev("pull_request.synchronize"), deps);
+      expect(calls.events).toEqual([]);
+    }
+    const open = fake({ pr: { state: "open" } });
+    await handleHygiene(ev("pull_request.synchronize"), open.deps);
+    expect(open.calls.events).toEqual([expect.objectContaining({ type: "pr.synchronized", pr: 5 })]);
+  });
+
+  it("a gate that passes on a review or a label reports the pass; one that does not pass reports nothing", async () => {
+    const passing = fake();
+    expect((await handleHygiene(review(), passing.deps)).evaluated).toEqual([5]);
+    expect(passing.calls.checks).toEqual([expect.objectContaining({ conclusion: "success" })]);
+    expect(passing.calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success" }]);
+    const labeled = fake();
+    await handleHygiene(ev("pull_request.labeled"), labeled.deps);
+    expect(labeled.calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success" }]);
+    const failing = fake({ api: { verifyLease: async () => ({ valid: false, reason: "expired" }) } });
+    await handleHygiene(review(), failing.deps);
+    expect(failing.calls.checks).toEqual([expect.objectContaining({ conclusion: "failure" })]);
+    expect(failing.calls.events).toEqual([]);
+    // The Task API being away never fails the run.
+    const away = fake({ api: { postEvent: async () => { throw new Error("Task API unavailable"); } } });
+    expect((await handleHygiene(review(), away.deps)).evaluated).toEqual([5]);
   });
 });
 
@@ -713,4 +895,52 @@ describe("security hardening: fork orchestrator/* rejection & unknown-person T0 
     expect(summaryOf(calls)).not.toContain("paths.kind");
     expect(calls.events[0]).toMatchObject({ type: "pr.opened", pr: 5, checks: "passing" });
   });
+});
+
+// A failed PR comment must not stop the close that follows it, nor vanish: it is logged as hygiene.comment_failed.
+describe("hygiene logs a failed PR comment and carries on", () => {
+  const capture = () => {
+    const logs: { level: string; message: string; fields: Record<string, unknown> }[] = [];
+    const layer = Logger.layer([Logger.make(({ logLevel, message, fiber }) => {
+      logs.push({ level: logLevel, message: (Array.isArray(message) ? message : [message]).map(String).join(" "), fields: { ...fiber.getRef(References.CurrentLogAnnotations) } });
+    })]);
+    return { logs, layer };
+  };
+  const failingComment = { commentOnPr: async () => { throw new GitHubError(403, "POST", "/repos/example/repo/issues/5/comments", "Resource not accessible by integration"); } };
+
+  effectIt.effect("closes the PR after a failed close explanation and logs the failure", () => Effect.gen(function* () {
+    const { logs, layer } = capture();
+    const { deps, calls } = fake({ pr: { head_ref: "patch-1" }, gh: failingComment });
+    const r = yield* handleHygieneEffect(ev(), deps).pipe(Effect.provide(layer));
+    expect(calls.closed).toEqual([[5, "naming"]]);
+    expect(r.closed).toEqual([5]);
+    expect(logs).toEqual([{
+      level: "Warn", message: "hygiene.comment_failed",
+      fields: { pr: 5, stage: "close", error_tag: "Lambda.GitHubError", status: 403, error: expect.stringContaining("-> 403") },
+    }]);
+  }));
+
+  effectIt.effect("keeps a fixable PR open after failed feedback and logs the failure", () => Effect.gen(function* () {
+    const { logs, layer } = capture();
+    const { deps, calls } = fake({
+      api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000011"], holder_reserved_ids: ["FND-000012"] }) },
+      gh: failingComment,
+    });
+    yield* handleHygieneEffect(ev(), deps).pipe(Effect.provide(layer));
+    expect(calls.checks[0]).toMatchObject({ conclusion: "failure" });
+    expect(calls.closed).toEqual([]);
+    expect(logs.map((l) => [l.message, l.fields.stage, l.fields.status])).toEqual([["hygiene.comment_failed", "feedback", 403]]);
+  }));
+
+  effectIt.effect("logs a failed record-pr feedback comment", () => Effect.gen(function* () {
+    const { logs, layer } = capture();
+    const { deps } = fake({ pr: { state: "open" }, gh: { commentOnPr: async () => { throw new TypeError("fetch failed"); } } });
+    const checkEv: NormalizedEvent = {
+      kind: "check_run.completed", delivery: "d-rec-fail", repo: "example/repo", sender: { id: 1, login: "github-actions[bot]" },
+      check: { name: "record-pr", head_sha: "b".repeat(40), status: "completed", conclusion: "failure", app_slug: "github-actions", external_id: null, pull_requests: [5] },
+    };
+    const r = yield* handleHygieneEffect(checkEv, deps).pipe(Effect.provide(layer));
+    expect(r.evaluated).toEqual([5]);
+    expect(logs.map((l) => l.fields)).toEqual([{ pr: 5, stage: "record-pr-feedback", error_tag: "TypeError", error: "fetch failed" }]);
+  }));
 });

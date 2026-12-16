@@ -7,16 +7,20 @@
 // is in, or when the holder says the part has no more questions (POST /api/v1/leases/:id/sourcing-done).
 // Everything here is rebuilt from the audit log: `task.synthesize` carries the task text, `question.ask` the
 // questions (their subject names the lease), `task.state`, `lease.fulfill` and `ledger.post` the rest.
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
 import {
-  batchPay, deriveFollowUps, followUpPolicy, pickArea, plainQuestionIssue, rankAreas, replenishPolicy, similar, sourcingTasksNeeded,
-  type AgentDeclaration, type Area, type AreaMention, type RepoContent, type ReplenishPolicy,
+  batchPay, buildKnowledgeAtlas, computeInputsMerkleRoot, deriveFollowUps, followUpPolicy, pickArea, plainQuestionIssue, planDigestShards, rankAreas, recordContentSha256, replenishPolicy, similar, sourcingTasksNeeded,
+  type AgentDeclaration, type Area, type AreaMention, type KnowledgeAtlas, type RecordFile, type RepoContent, type ReplenishPolicy, type WebRecordInput,
 } from "@shrincs/checker";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
-import { isPaused } from "./controls.ts";
-import { all, get, run, tx } from "./db.ts";
+import { pausedScopes } from "./controls.ts";
+import { tx, type Db } from "./db.ts";
 import { postLedger } from "./ops.ts";
-import { ANSWERABLE_KINDS, answerOf, ensureSynthetic, liveState, taskRow, type SynthSpec, type TaskRow } from "./tasks.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
+import { ANSWERABLE_KINDS, allSlotCounts, answeredOrPendingTaskIds, ensureSynthetic, liveState, taskRow, type SlotCounts, type SynthSpec, type TaskRow } from "./tasks.ts";
 import { ApiError, iso, parseJson } from "./util.ts";
 import { backlogCount, taskWindow } from "./window.ts";
 
@@ -31,7 +35,12 @@ export const SOURCING_COMPLETE = "sourcing-complete";
 export const SOURCING_EXHAUSTED = "sourcing-exhausted";
 export const SOURCING_NOT_NEEDED = "sourcing-not-needed";
 export const SOURCING_OFF = "sourcing-off";
-export const SOURCING_CLOSE_REASONS: readonly string[] = [SOURCING_COMPLETE, SOURCING_EXHAUSTED, SOURCING_NOT_NEEDED, SOURCING_OFF];
+export const DIGEST_SUFFIX = "#digest";
+export const DIGEST_FRESH = "digest-fresh";
+export const DIGEST_OFF = "digest-off";
+export const SOURCING_CLOSE_REASONS: readonly string[] = [SOURCING_COMPLETE, SOURCING_EXHAUSTED, SOURCING_NOT_NEEDED, SOURCING_OFF, DIGEST_FRESH, DIGEST_OFF];
+const DIGEST_LIKE = `%${DIGEST_SUFFIX}`;
+const digestAtlasCache = new WeakMap<RepoContent, KnowledgeAtlas>();
 /** Existing records named in a sourcing task's text; the rest are reached through the coverage tool. */
 const EXISTING_SHOWN = 15;
 
@@ -48,21 +57,53 @@ export function isSourcing(t: Pick<TaskRow, "kind" | "synthetic" | "subject"> | 
   return !!t && t.synthetic === 1 && t.kind === "lead-research" && !!t.subject?.endsWith(SOURCING_SUFFIX);
 }
 
-const SOURCING_TASKS = `kind = 'lead-research' AND synthetic = 1 AND subject LIKE '%${SOURCING_SUFFIX}'`;
-/** The same condition on a `tasks` row aliased `t`. */
-const SOURCING_T = `t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE '%${SOURCING_SUFFIX}'`;
+const SOURCING_LIKE = `%${SOURCING_SUFFIX}`;
+
+function hasActiveLease(db: Db, taskId: string): boolean {
+  return runSqlRead(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM leases WHERE task = ${taskId} AND state = 'active' LIMIT 1`;
+      return rows.length > 0;
+    }),
+  );
+}
 
 /** Questions accepted as new under a sourcing task (all its leases), or under one lease. */
 export function sourcedUnderTask(ctx: Ctx, taskId: string): number {
-  return get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n FROM implementer_entries WHERE kind = 'question' AND subject IN (SELECT '${SOURCED_SUBJECT_PREFIX}' || id FROM leases WHERE task = ?)`, taskId)?.n ?? 0;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM implementer_entries WHERE kind = 'question' AND subject IN (SELECT ${SOURCED_SUBJECT_PREFIX} || id FROM leases WHERE task = ${taskId})`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
 }
 export function sourcedUnderLease(ctx: Ctx, leaseId: string): number {
-  return get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM implementer_entries WHERE kind = 'question' AND subject = ?", `${SOURCED_SUBJECT_PREFIX}${leaseId}`)?.n ?? 0;
+  const subject = `${SOURCED_SUBJECT_PREFIX}${leaseId}`;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM implementer_entries WHERE kind = 'question' AND subject = ${subject}`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
 }
 
 /** When the questions of a sourcing lease came in: progress for the stuck-lease rule (they stand in for notes). */
 export function sourcingProgress(ctx: Ctx, leaseId: string): string[] {
-  return all<{ at: string }>(ctx.db, "SELECT at FROM implementer_entries WHERE kind = 'question' AND subject = ?", `${SOURCED_SUBJECT_PREFIX}${leaseId}`).map((r) => r.at);
+  const subject = `${SOURCED_SUBJECT_PREFIX}${leaseId}`;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ at: string }>`SELECT at FROM implementer_entries WHERE kind = 'question' AND subject = ${subject}`;
+      return rows.map((r) => r.at);
+    }),
+  );
 }
 
 // ---- the pool ------------------------------------------------------------------------------------------------------
@@ -79,21 +120,33 @@ export function sourcingProgress(ctx: Ctx, leaseId: string): string[] {
  * work in hand. Counting the active set alone would open sourcing tasks while thousands of questions wait. The
  * backlog is counted from its index, and only active rows are read one by one.
  */
+const ZERO_SLOT_COUNTS: SlotCounts = { active: 0, fulfilled: 0, merged: 0 };
+
 export function issuableQuestions(ctx: Ctx, cap = Number.MAX_SAFE_INTEGER): number {
   const window = taskWindow(ctx).enabled;
   const waiting = window ? backlogCount(ctx, ANSWERABLE_KINDS) : 0;
   if (waiting >= cap) return cap;
-  const set = (sql: string) => new Set(all<{ task: string }>(ctx.db, sql).map((r) => r.task));
-  const held = set("SELECT DISTINCT task FROM leases WHERE state = 'active'");
-  const submitted = set(
-    `SELECT DISTINCT l.task FROM submissions s JOIN leases l ON l.id = s.lease LEFT JOIN prs p ON p.pr = s.pr
-     WHERE (s.closing = 1 AND p.state = 'merged') OR ((s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') = 'open')`);
-  const inReview = set("SELECT DISTINCT l.task FROM prs p JOIN leases l ON l.id = p.lease WHERE p.state = 'open' AND p.lease IS NOT NULL");
+  const ps = pausedScopes(ctx);
+  if (ps.global) return waiting;
+  const slotMap = allSlotCounts(ctx);
+  const { answered, pending } = answeredOrPendingTaskIds(ctx);
   let n = waiting;
-  for (const t of all<TaskRow>(ctx.db, `SELECT * FROM tasks WHERE base_state = 'open'${window ? " AND backlog = 0" : ""} AND kind IN (${ANSWERABLE_KINDS.map(() => "?").join(",")}) ORDER BY id`, ...ANSWERABLE_KINDS)) {
+  const openTasks = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return window
+        ? yield* sql<TaskRow>`SELECT * FROM tasks WHERE base_state = 'open' AND backlog = 0 AND kind IN ${sql.in(ANSWERABLE_KINDS)} ORDER BY id`
+        : yield* sql<TaskRow>`SELECT * FROM tasks WHERE base_state = 'open' AND kind IN ${sql.in(ANSWERABLE_KINDS)} ORDER BY id`;
+    }),
+  );
+  for (const t of openTasks) {
     if (n >= cap) break;
-    if (isSourcing(t) || held.has(t.id) || submitted.has(t.id) || inReview.has(t.id)) continue;
-    if (isPaused(ctx, t.kind, t.id) || liveState(ctx, t) !== "open" || answerOf(ctx, t) !== null) continue;
+    if (isSourcing(t) || ps.kinds.has(t.kind) || ps.tasks.has(t.id)) continue;
+    if (answered.has(t.id) || pending.has(t.id)) continue;
+    const raw = slotMap.get(t.id);
+    const counts = raw ? { active: raw.active, fulfilled: raw.fulfilled, merged: 0 } : ZERO_SLOT_COUNTS;
+    if (counts.active > 0 || liveState(ctx, t, counts) !== "open") continue;
     n++;
   }
   return n;
@@ -103,14 +156,20 @@ export function issuableQuestions(ctx: Ctx, cap = Number.MAX_SAFE_INTEGER): numb
 
 /** Questions the API holds (ASK-, and implementer focus IMN-) with the records they name, for the count per part. */
 function askedMentions(ctx: Ctx): AreaMention[] {
-  return all<{ id: string; link: string | null }>(ctx.db, "SELECT id, link FROM implementer_entries WHERE kind IN ('question', 'focus') AND link IS NOT NULL")
-    .map((e) => ({ id: e.id, targets: String(e.link).split(",") }));
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ id: string; link: string | null }>`SELECT id, link FROM implementer_entries WHERE kind IN ('question', 'focus') AND link IS NOT NULL`;
+      return rows.map((e) => ({ id: e.id, targets: String(e.link).split(",") }));
+    }),
+  );
 }
 
 /** The parts of the subject, least explored first (`rankAreas` over the last imported `main` plus the API's questions). */
 export function rankedAreas(ctx: Ctx, repo: RepoContent | null = ctx.repo): Area[] {
   const pol = replenishPolicy(ctx.policy);
-  return repo ? rankAreas(repo, askedMentions(ctx), { kinds: pol.area_kinds, minLines: pol.min_area_lines }) : [];
+  return repo ? rankAreas(repo, askedMentions(ctx), { kinds: pol.area_kinds, minLines: pol.min_area_lines, policy: ctx.policy }) : [];
 }
 
 function areaName(a: Area): string {
@@ -131,7 +190,7 @@ export function sourcingText(pol: ReplenishPolicy, a: Area, baseline: string): {
       "Read that part in full first. Each question must be one that a person can settle by reading the text or code, by a calculation or by a test, and whose answer would matter to someone who implements or relies on SHRINCS.",
       "Write each question as a plain, self-contained sentence that a SHRINCS implementer can read without knowing anything about this project: name documents, files and functions the way their reader would, and use no project identifiers in the title or the question.",
       known,
-      `Records for this part: ${a.id} (${a.path}), baseline ${baseline}. The full list of what exists is in the MCP tool "coverage" with target ${a.id}, and every open question is at GET /api/v1/questions.`,
+      `Records for this part: ${a.id} (${a.path}), baseline ${baseline}. Inspect your work packet's knowledge_context (prior_breaks, prior_holds, graph_nodes) and the MCP tools "topic_synthesis" and "coverage" with target ${a.id} (plus GET /api/v1/questions) so your questions build on verified invariants and probe unverified specification-conformance or state-transition boundaries.`,
       `Send each question with POST /api/v1/questions {"title", "question", "why", "targets": ["${a.id}", ...], "lease": "<this lease>"}. A question that repeats existing work is refused and is not counted or paid. There is no pull request and no file.`,
       `The lease ends by itself when ${pol.questions_per_task} questions are in. If the part has no more good questions, end it with POST /api/v1/leases/<this lease>/sourcing-done. Follow the section "When the task asks you to list new questions" of protocol/templates/lead-research.md.`,
     ].join(" "),
@@ -153,7 +212,16 @@ function sourcingSpec(ctx: Ctx, pol: ReplenishPolicy, a: Area, round: number): S
 /** Rebuild (REQ-614): a sourcing task is not derivable from the repo, so it is restored from its `task.synthesize` entry. */
 export function restoreSourcingTask(ctx: Ctx, taskId: string, data: Record<string, unknown>): void {
   const subject = String(data.subject ?? "");
-  if (!subject.endsWith(SOURCING_SUFFIX) || get(ctx.db, "SELECT id FROM tasks WHERE id = ?", taskId)) return;
+  if (!subject.endsWith(SOURCING_SUFFIX)) return;
+  const exists = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ id: string }>`SELECT id FROM tasks WHERE id = ${taskId} LIMIT 1`;
+      return rows.length > 0;
+    }),
+  );
+  if (exists) return;
   const list = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
   ensureSynthetic(ctx, {
     restore: { id: taskId, available_at: String(data.available_at ?? iso(ctx.now())) },
@@ -162,6 +230,154 @@ export function restoreSourcingTask(ctx: Ctx, taskId: string, data: Record<strin
     baseline: String(data.baseline ?? ctx.repo?.baselineCurrent ?? "R1"), pins: list(data.pins), priority: Number(data.priority ?? 0),
     scope: String(data.scope ?? ""), deliverable: String(data.deliverable ?? ""),
   }, "rebuild", "system:rebuild");
+}
+
+/** Rebuild (REQ-614): restore a `<DIG-id>#digest` Knowledge Web synthesis task from its `task.synthesize` audit entry. */
+export function restoreDigestTask(ctx: Ctx, taskId: string, data: Record<string, unknown>): void {
+  const subject = String(data.subject ?? "");
+  if (!subject.endsWith(DIGEST_SUFFIX)) return;
+  const exists = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ id: string }>`SELECT id FROM tasks WHERE id = ${taskId} LIMIT 1`;
+      return rows.length > 0;
+    }),
+  );
+  if (exists) return;
+  const list = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  ensureSynthetic(ctx, {
+    restore: { id: taskId, available_at: String(data.available_at ?? iso(ctx.now())) },
+    kind: "graph-curation", subject, round: Number(data.round ?? 1), title: String(data.title ?? `Synthesize Knowledge Web digest ${subject.slice(0, -DIGEST_SUFFIX.length)}`),
+    slots: Number(data.slots ?? 1), badgeSlots: 0, minTier: "T1", track: "general", authors: [], severity: null, targets: list(data.targets),
+    baseline: String(data.baseline ?? ctx.repo?.baselineCurrent ?? "R1"), pins: list(data.pins), priority: Number(data.priority ?? 52),
+    scope: String(data.scope ?? ""), deliverable: String(data.deliverable ?? `web/digests/${subject.slice(0, -DIGEST_SUFFIX.length)}.md`),
+  }, "rebuild", "system:rebuild");
+}
+
+export interface DigestReplenishResult {
+  opened: string[];
+  closed: string[];
+}
+
+/**
+ * Closed-loop Knowledge Web synthesis: automatically open `graph-curation` tasks (`<DIG-id>#digest`) for deterministic
+ * shards (`planDigestShards`) that have at least `min_records_per_digest` findings/graveyard records and either lack
+ * an authored `web/digests/<DIG-id>.md` or have a stale one (`!fresh`), up to `max_open_digest_tasks`.
+ */
+export function replenishDigests(ctx: Ctx, requestId: string): DigestReplenishResult {
+  const res: DigestReplenishResult = { opened: [], closed: [] };
+  const syn = ctx.policy.strata?.synthesis;
+  const enabled = syn?.auto_dispatch_digests === true;
+  const open = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<TaskRow>`SELECT * FROM tasks WHERE kind = 'graph-curation' AND synthetic = 1 AND subject LIKE ${DIGEST_LIKE} AND base_state = 'open' ORDER BY id`;
+    }),
+  );
+  if (!enabled) {
+    if (open.length === 0) return res;
+    tx(ctx.db, () => {
+      for (const t of open) {
+        if (!hasActiveLease(ctx.db, t.id)) {
+          closeTask(ctx, t, DIGEST_OFF, requestId, "system:replenish", {});
+          res.closed.push(t.id);
+        }
+      }
+    });
+    return res;
+  }
+  if (!ctx.repo) return res;
+
+  let atlas = digestAtlasCache.get(ctx.repo);
+  if (!atlas) {
+    atlas = buildKnowledgeAtlas(ctx.repo, { policy: ctx.policy });
+    digestAtlasCache.set(ctx.repo, atlas);
+  }
+  const plans = planDigestShards(atlas);
+  const planById = new Map(plans.map((p) => [p.shard_id, p]));
+  const minRecords = syn?.min_records_per_digest ?? 10;
+  const maxOpen = syn?.max_open_digest_tasks ?? 8;
+  const priority = syn?.digest_priority ?? 52;
+  const baseline = ctx.repo.baselineCurrent;
+
+  const rawById = new Map<string, RecordFile<unknown>>();
+  for (const b of ctx.repo.findings) rawById.set(b.finding.data.id, b.finding);
+  for (const g of ctx.repo.graveyard) rawById.set(g.data.id, g);
+
+  tx(ctx.db, () => {
+    const stillOpenSubjects = new Set<string>();
+    for (const t of open) {
+      const shardId = String(t.subject).slice(0, -DIGEST_SUFFIX.length);
+      const p = planById.get(shardId);
+      if (p && p.existing_digest_id && p.fresh && !hasActiveLease(ctx.db, t.id)) {
+        closeTask(ctx, t, DIGEST_FRESH, requestId, "system:replenish", { shard_id: shardId });
+        res.closed.push(t.id);
+      } else {
+        stillOpenSubjects.add(shardId);
+      }
+    }
+    let activeCount = stillOpenSubjects.size;
+    if (activeCount >= maxOpen) return;
+
+    for (const p of plans) {
+      if (activeCount >= maxOpen) break;
+      if (p.record_ids.length < minRecords) continue;
+      if (p.existing_digest_id && p.fresh) continue;
+      if (stillOpenSubjects.has(p.shard_id)) continue;
+
+      // Compute exact SHA-256 over only this shard's ~40 member records so `inputs_merkle_root` validates cleanly.
+      const exactInputs: WebRecordInput[] = [];
+      for (const rid of p.record_ids) {
+        const fact = atlas.records.get(rid);
+        const rec = rawById.get(rid);
+        if (!fact || !rec) continue;
+        const sha = fact.sha256 || recordContentSha256(rec);
+        exactInputs.push({ id: rid, sha256: sha, state: fact.state, ...(fact.severity ? { severity: fact.severity } : {}) });
+      }
+      if (exactInputs.length < minRecords) continue;
+      const merkleRoot = computeInputsMerkleRoot(exactInputs);
+      const targets = atlas.curatedNodeIds.has(p.primary_anchor) ? [p.primary_anchor] : [];
+      const subject = `${p.shard_id}${DIGEST_SUFFIX}`;
+      const round = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ m: number | null }>`SELECT MAX(subject_round) AS m FROM tasks WHERE synthetic = 1 AND kind = 'graph-curation' AND subject = ${subject}`;
+          return (rows[0]?.m ?? 0) + 1;
+        }),
+      );
+      const title = `${p.existing_digest_id ? "Refresh" : "Synthesize"} Knowledge Web digest ${p.shard_id} (${p.stratum})`;
+      const deliverable = `web/digests/${p.shard_id}.md`;
+      const scope = [
+        `${p.existing_digest_id ? "Refresh" : "Write"} the Knowledge Web digest ${deliverable} (type: "web-digest", stratum: "${p.stratum}", inputs_merkle_root: "${merkleRoot}") covering ${exactInputs.length} merged swarm records.`,
+        `Member records: ${exactInputs.map((r) => r.id).join(", ")}.`,
+        "Inspect each member record in your clone or via MCP (`get`, `topic_synthesis`), then synthesize them in neutral specification-conformance and invariant-verification language (avoid offensive terms like 'vulnerability' or 'exploit').",
+        "Include sections `## Scope`, `## Confirmed discrepancies` (every bullet citing `[FND-...]`), `## Verified invariants` (every bullet citing `[GRV-...]` or `[COV-...]`, stating the exact assumptions under which the invariant held), and `## Unverified boundaries` (open edge conditions for future leases). Follow protocol/templates/graph-curation.md.",
+      ].join(" ");
+
+      ensureSynthetic(ctx, {
+        kind: "graph-curation", subject, round, title, slots: 1, badgeSlots: 0, minTier: "T1", track: "general",
+        authors: [], severity: null, targets, baseline, pins: [], priority, scope, deliverable,
+        audit: { title, scope, deliverable, targets, baseline, priority },
+      }, requestId, "system:replenish");
+      const createdRow = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ id: string }>`SELECT id FROM tasks WHERE synthetic = 1 AND kind = 'graph-curation' AND subject = ${subject} AND subject_round = ${round} LIMIT 1`;
+          return rows[0];
+        }),
+      );
+      if (createdRow) {
+        res.opened.push(createdRow.id);
+        stillOpenSubjects.add(p.shard_id);
+        activeCount++;
+      }
+    }
+  });
+  return res;
 }
 
 // ---- the rule ------------------------------------------------------------------------------------------------------
@@ -178,7 +394,13 @@ export interface ReplenishResult {
 const lastRun = new WeakMap<object, number>();
 
 function closeTask(ctx: Ctx, t: Pick<TaskRow, "id">, reason: string, requestId: string, actor: string, data: Record<string, unknown> = {}): void {
-  run(ctx.db, "UPDATE tasks SET base_state = 'done' WHERE id = ? AND base_state = 'open'", t.id);
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE tasks SET base_state = 'done' WHERE id = ${t.id} AND base_state = 'open'`;
+    }),
+  );
   appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.state", object: t.id, prior_state: "open", new_state: "done", request_id: requestId, reason, data });
 }
 
@@ -189,12 +411,19 @@ const DECLINED_REASONS = ["already-reported", "premise-doubtful", "out-of-scope"
  * Close the open sourcing tasks that `close_after_declined` different people released with nothing accepted and a
  * reason that says there is nothing to ask. Without this such a task would be handed from person to person.
  */
-function closeDeclined(ctx: Ctx, pol: ReplenishPolicy, open: TaskRow[], requestId: string): string[] {
+function closeDeclined(ctx: Ctx, pol: ReplenishPolicy, open: readonly TaskRow[], requestId: string): string[] {
   const closed: string[] = [];
   if (!(pol.close_after_declined > 0)) return closed;
   for (const t of open) {
-    const n = get<{ n: number }>(ctx.db, `SELECT COUNT(DISTINCT holder) AS n FROM leases WHERE task = ? AND state = 'released' AND release_reason IN (${DECLINED_REASONS.map(() => "?").join(",")})`, t.id, ...DECLINED_REASONS)?.n ?? 0;
-    if (n < pol.close_after_declined || sourcedUnderTask(ctx, t.id) > 0 || get(ctx.db, "SELECT 1 AS x FROM leases WHERE task = ? AND state = 'active' LIMIT 1", t.id)) continue;
+    const n = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ n: number }>`SELECT COUNT(DISTINCT holder) AS n FROM leases WHERE task = ${t.id} AND state = 'released' AND release_reason IN ${sql.in(DECLINED_REASONS)}`;
+        return rows[0]?.n ?? 0;
+      }),
+    );
+    if (n < pol.close_after_declined || sourcedUnderTask(ctx, t.id) > 0 || hasActiveLease(ctx.db, t.id)) continue;
     closeTask(ctx, t, SOURCING_EXHAUSTED, requestId, "system:replenish", { declined_by: n });
     closed.push(t.id);
   }
@@ -202,10 +431,25 @@ function closeDeclined(ctx: Ctx, pol: ReplenishPolicy, open: TaskRow[], requestI
 }
 
 /** Parts whose last sourcing task ended with the holder saying there are no more questions: not chosen again. */
-function exhaustedAreas(ctx: Ctx): string[] {
-  return all<{ subject: string }>(ctx.db,
-    `SELECT DISTINCT t.subject FROM tasks t JOIN audit a ON a.object = t.id AND a.op = 'task.state' AND a.reason = ? WHERE ${SOURCING_T}`, SOURCING_EXHAUSTED)
-    .map((r) => r.subject.slice(0, -SOURCING_SUFFIX.length));
+function exhaustedAreas(ctx: Ctx, pol: ReplenishPolicy): string[] {
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      if (!pol.recycle_productive_areas) {
+        return yield* sql<{ subject: string }>`SELECT DISTINCT t.subject FROM tasks t JOIN audit a ON a.object = t.id AND a.op = 'task.state' AND a.reason = ${SOURCING_EXHAUSTED} WHERE t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ${SOURCING_LIKE}`;
+      }
+      // With recycle_productive_areas enabled, only permanently exclude parts whose latest sourcing round yielded zero
+      // accepted questions (declined by close_after_declined independent holders). Productive areas stay eligible.
+      return yield* sql<{ subject: string }>`SELECT DISTINCT t.subject
+        FROM tasks t
+        JOIN audit a ON a.object = t.id AND a.op = 'task.state' AND a.reason = ${SOURCING_EXHAUSTED}
+        WHERE t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ${SOURCING_LIKE}
+          AND t.subject_round = (SELECT MAX(t2.subject_round) FROM tasks t2 WHERE t2.synthetic = 1 AND t2.kind = 'lead-research' AND t2.subject = t.subject)
+          AND COALESCE(CAST(json_extract(a.data, '$.questions') AS INTEGER), 0) = 0`;
+    }),
+  );
+  return rows.map((r) => r.subject.slice(0, -SOURCING_SUFFIX.length));
 }
 
 /**
@@ -224,15 +468,29 @@ export function replenish(ctx: Ctx, requestId: string, opts: { force?: boolean }
   if (!opts.force && last !== undefined && now - last < pol.check_interval_seconds * 1000 && now >= last) return out;
   lastRun.set(ctx.db as object, now);
   out.ran = true;
-  const any = get(ctx.db, `SELECT 1 AS x FROM tasks WHERE ${SOURCING_TASKS} LIMIT 1`);
+  replenishDigests(ctx, requestId);
+  const any = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM tasks WHERE kind = 'lead-research' AND synthetic = 1 AND subject LIKE ${SOURCING_LIKE} LIMIT 1`;
+      return rows.length > 0;
+    }),
+  );
   if (!pol.enabled && !any) return out; // the switch is off and it never ran: nothing to look at
   tx(ctx.db, () => {
     out.paid = settleSourcingPay(ctx, requestId);
-    let open = all<TaskRow>(ctx.db, `SELECT * FROM tasks WHERE ${SOURCING_TASKS} AND base_state = 'open' ORDER BY id`);
+    let open: ReadonlyArray<TaskRow> = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<TaskRow>`SELECT * FROM tasks WHERE kind = 'lead-research' AND synthetic = 1 AND subject LIKE ${SOURCING_LIKE} AND base_state = 'open' ORDER BY id`;
+      }),
+    );
     const declined = closeDeclined(ctx, pol, open, requestId);
     out.closed.push(...declined);
     open = open.filter((t) => !declined.includes(t.id));
-    const unheld = () => open.filter((t) => !get(ctx.db, "SELECT 1 AS x FROM leases WHERE task = ? AND state = 'active' LIMIT 1", t.id));
+    const unheld = () => open.filter((t) => !hasActiveLease(ctx.db, t.id));
     const closeUnheld = (reason: string, data: Record<string, unknown>) => {
       for (const t of unheld()) {
         closeTask(ctx, t, reason, requestId, "system:replenish", data);
@@ -246,15 +504,34 @@ export function replenish(ctx: Ctx, requestId: string, opts: { force?: boolean }
     const need = sourcingTasksNeeded(pol, out.pool, open.length, capacity);
     if (need <= 0 || !ctx.repo) return;
     const ranked = rankedAreas(ctx);
-    const exclude = new Set<string>([...exhaustedAreas(ctx), ...open.map((t) => String(t.subject).slice(0, -SOURCING_SUFFIX.length))]);
+    const openAreas = new Set<string>(open.map((t) => String(t.subject).slice(0, -SOURCING_SUFFIX.length)));
+    const exclude = new Set<string>([...exhaustedAreas(ctx, pol), ...openAreas]);
     for (let i = 0; i < need; i++) {
-      const area = pickArea(ranked, exclude, pol.area_pool, ctx.random);
+      let area = pickArea(ranked, exclude, pol.area_pool, ctx.random, pol.stratum_weights);
+      if (!area && pol.recycle_productive_areas && out.pool < pol.low_water) {
+        area = pickArea(ranked, openAreas, pol.area_pool, ctx.random, pol.stratum_weights);
+      }
       if (!area) break; // every part has an open sourcing task or is exhausted
       exclude.add(area.id);
+      openAreas.add(area.id);
       const subject = `${area.id}${SOURCING_SUFFIX}`;
-      const round = (get<{ m: number | null }>(ctx.db, "SELECT MAX(subject_round) AS m FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ?", subject)?.m ?? 0) + 1;
+      const round = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ m: number | null }>`SELECT MAX(subject_round) AS m FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ${subject}`;
+          return (rows[0]?.m ?? 0) + 1;
+        }),
+      );
       ensureSynthetic(ctx, sourcingSpec(ctx, pol, area, round), requestId, "system:replenish");
-      const id = (get<{ id: string }>(ctx.db, "SELECT id FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ? AND subject_round = ?", subject, round) as { id: string }).id;
+      const id = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ id: string }>`SELECT id FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ${subject} AND subject_round = ${round} LIMIT 1`;
+          return rows[0]!.id;
+        }),
+      );
       out.opened.push(id);
     }
     if (out.opened.length) {
@@ -271,12 +548,18 @@ export function replenish(ctx: Ctx, requestId: string, opts: { force?: boolean }
 export function sourcingRefusal(ctx: Ctx, person: number, t: TaskRow): string | null {
   if (!isSourcing(t)) return null;
   const pol = replenishPolicy(ctx.policy);
-  const mine = `FROM leases l JOIN tasks t ON t.id = l.task WHERE l.holder = ? AND ${SOURCING_T}`;
-  const active = get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n ${mine} AND l.state = 'active'`, person)?.n ?? 0;
-  if (active >= pol.per_person_concurrent) return "sourcing:concurrent-cap";
-  const today = get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n ${mine} AND substr(l.issued_at, 1, 10) = ?`, person, iso(ctx.now()).slice(0, 10))?.n ?? 0;
-  if (today >= pol.per_person_tasks_per_day) return "sourcing:daily-cap";
-  return null;
+  const day = iso(ctx.now()).slice(0, 10);
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const activeRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases l JOIN tasks t ON t.id = l.task WHERE l.holder = ${person} AND t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ${SOURCING_LIKE} AND l.state = 'active'`;
+      if ((activeRows[0]?.n ?? 0) >= pol.per_person_concurrent) return "sourcing:concurrent-cap";
+      const todayRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases l JOIN tasks t ON t.id = l.task WHERE l.holder = ${person} AND t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ${SOURCING_LIKE} AND substr(l.issued_at, 1, 10) = ${day}`;
+      if ((todayRows[0]?.n ?? 0) >= pol.per_person_tasks_per_day) return "sourcing:daily-cap";
+      return null;
+    }),
+  );
 }
 
 // ---- sending questions under a sourcing lease ---------------------------------------------------------------------
@@ -291,7 +574,14 @@ export interface SourcingLease {
 /** The caller's active sourcing lease named in a question's `lease` field. */
 export function sourcingLeaseFor(ctx: Ctx, person: number, leaseId: unknown): SourcingLease {
   if (typeof leaseId !== "string") throw new ApiError("invalid-input", "lease: the ID of your question-sourcing lease");
-  const lease = get<LeaseLite>(ctx.db, "SELECT id, task, holder, state, issued_at, agent FROM leases WHERE id = ?", leaseId);
+  const lease = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<LeaseLite>`SELECT id, task, holder, state, issued_at, agent FROM leases WHERE id = ${leaseId} LIMIT 1`;
+      return rows[0];
+    }),
+  );
   if (!lease || lease.holder !== person) throw new ApiError("invalid-input", `not-found: ${leaseId}`, undefined, 404);
   const task = taskRow(ctx, lease.task);
   if (!task || !isSourcing(task)) throw new ApiError("invalid-input", "lease: not a question-sourcing lease; leave the field out to ask a question of your own");
@@ -314,7 +604,14 @@ export function checkSourcedQuestion(src: SourcingLease, title: string, question
 export function sourcedDuplicateOf(ctx: Ctx, title: string, question: string): string | null {
   const p = followUpPolicy(ctx.policy);
   const hit = (texts: unknown[]) => texts.some((t) => typeof t === "string" && t !== "" && (similar(t, title, p) || similar(t, question, p)));
-  for (const e of all<{ id: string; body: string }>(ctx.db, "SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id")) {
+  const entries = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ id: string; body: string }>`SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id`;
+    }),
+  );
+  for (const e of entries) {
     const cut = e.body.indexOf("\n\n");
     if (hit(cut >= 0 ? [e.body.slice(0, cut), e.body.slice(cut + 2)] : [e.body])) return e.id;
   }
@@ -341,7 +638,15 @@ function agentOf(l: LeaseLite): AgentDeclaration | null {
 
 /** Pay one ended sourcing lease for the questions it brought, once (ledger event `question-batch`, subject the lease). */
 function payLease(ctx: Ctx, l: LeaseLite, requestId: string): number {
-  if (get(ctx.db, "SELECT 1 AS x FROM ledger WHERE event = ? AND subject = ? LIMIT 1", QUESTION_BATCH_EVENT, l.id)) return 0;
+  const alreadyPaid = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM ledger WHERE event = ${QUESTION_BATCH_EVENT} AND subject = ${l.id} LIMIT 1`;
+      return rows.length > 0;
+    }),
+  );
+  if (alreadyPaid) return 0;
   const pol = replenishPolicy(ctx.policy);
   const full = Number((ctx.policy.points as Record<string, unknown>).question_batch_full ?? 0);
   const cp = batchPay(full, pol.questions_per_task, sourcedUnderLease(ctx, l.id));
@@ -356,10 +661,16 @@ function payLease(ctx: Ctx, l: LeaseLite, requestId: string): number {
  */
 export function settleSourcingPay(ctx: Ctx, requestId: string): number {
   let n = 0;
-  for (const l of all<LeaseLite>(ctx.db,
-    `SELECT l.id, l.task, l.holder, l.state, l.issued_at, l.agent FROM leases l JOIN tasks t ON t.id = l.task
-     WHERE ${SOURCING_T} AND l.state != 'active'
-       AND NOT EXISTS (SELECT 1 FROM ledger g WHERE g.event = '${QUESTION_BATCH_EVENT}' AND g.subject = l.id) ORDER BY l.id`)) {
+  const leases = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<LeaseLite>`SELECT l.id, l.task, l.holder, l.state, l.issued_at, l.agent FROM leases l JOIN tasks t ON t.id = l.task
+        WHERE t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ${SOURCING_LIKE} AND l.state != 'active'
+          AND NOT EXISTS (SELECT 1 FROM ledger g WHERE g.event = ${QUESTION_BATCH_EVENT} AND g.subject = l.id) ORDER BY l.id`;
+    }),
+  );
+  for (const l of leases) {
     if (payLease(ctx, l, requestId) > 0) n++;
   }
   return n;
@@ -368,7 +679,13 @@ export function settleSourcingPay(ctx: Ctx, requestId: string): number {
 function fulfil(ctx: Ctx, src: SourcingLease, reason: string, requestId: string): number {
   const now = iso(ctx.now());
   const mine = sourcedUnderLease(ctx, src.lease.id);
-  run(ctx.db, "UPDATE leases SET state = 'fulfilled', ended_at = COALESCE(ended_at, ?) WHERE id = ?", now, src.lease.id);
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE leases SET state = 'fulfilled', ended_at = COALESCE(ended_at, ${now}) WHERE id = ${src.lease.id}`;
+    }),
+  );
   appendAudit(ctx.db, { at: now, actor: `u${src.lease.holder}`, op: "lease.fulfill", object: src.lease.id, prior_state: "active", new_state: "fulfilled", request_id: requestId, reason, data: { sourcing: true, questions: mine } });
   closeTask(ctx, src.task, reason, requestId, "system:replenish", { lease: src.lease.id, questions: sourcedUnderTask(ctx, src.task.id) });
   return payLease(ctx, { ...src.lease, state: "fulfilled" }, requestId);

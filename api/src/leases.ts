@@ -1,23 +1,41 @@
 // Leasing lifecycle (01 §3.2, §4.5, §5.4–5.7, §5.10, §6.2): eligibility, dispatch, heartbeat, extend, notes,
 // release, expiry sweep, submissions and ID reservation. Every mutation runs in BEGIN IMMEDIATE with its audit entry.
 import { GUARDRAIL_REASON, guardrailHeldTaskIds, heldFromAgent, isGuardrailHeld, settleGuardrailRelease } from "./guardrail.ts";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { MAX_SUBAGENTS, envelope, followUpPolicy, newBoundary, similar, tokens, type AgentDeclaration, type Envelope, type SubagentDeclaration } from "@shrincs/checker";
-import { Schema, Struct } from "effect";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { MAX_SUBAGENTS, buildKnowledgeAtlas, buildLeaseKnowledgeContext, currentRound, envelope, followUpPolicy, newBoundary, similar, tokens, type AgentDeclaration, type Envelope, type KnowledgeAtlas, type RepoContent, type SubagentDeclaration } from "@shrincs/checker";
+
+const leaseAtlasCache = new WeakMap<RepoContent, KnowledgeAtlas>();
+function leaseAtlas(ctx: Ctx): KnowledgeAtlas | null {
+  if (!ctx.repo) return null;
+  let a = leaseAtlasCache.get(ctx.repo);
+  if (!a) {
+    a = buildKnowledgeAtlas(ctx.repo, { policy: ctx.policy });
+    leaseAtlasCache.set(ctx.repo, a);
+  }
+  return a;
+}
+import { Effect, Schema, Struct } from "effect";
+import { SqlClient, SqlError } from "effect/sql";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { clusters, isPaused, mode, pausedScopes } from "./controls.ts";
-import { all, get, run, tx } from "./db.ts";
+import { tx } from "./db.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { TitleIndex } from "./dedup.ts";
+import { isMisalignmentTask, recordMisalignmentGuardrailRelease } from "./graveyard-mission.ts";
+import { suggestAlternatives } from "./issue-map.ts";
 import { isSourcing, replenish, sourcingProgress, sourcingRefusal } from "./replenish.ts";
 import { lintText } from "./lint.ts";
 import {
-  effectiveTier, isBadge, isConflicted, limits, personRow, probation, requirePerson, syncException, throughput, type Capability, type PersonRow,
+  effectiveTier, isBadge, isConflicted, limits, newAccountAllowance, personRow, probation, requirePerson, syncException, throughput, type Capability, type PersonRow,
 } from "./people.ts";
-import { UNBOUNDED, UNSOLICITED, allSlotCounts, answerOf, answerRecordAuthors, answerRecordLease, answeredDuplicateIndex, answeredOrPendingTaskIds, hasPendingAnswer, liveState, nextId, recordReviewHistory, settleAnswered, taskDisplayTitle, taskRow, singleAnswerKinds, withheld, withheldSets, type SlotCounts, type TaskRow, type Withheld } from "./tasks.ts";
-import { ApiError, DAY, HOUR, MIN, SEV_RANK, TIER_RANK, addMs, canonical, iso, isStringArray, parseJson, sha256 } from "./util.ts";
-import { BACKLOG_REFUSAL, isBacklogged, refillWindow, taskWindow } from "./window.ts";
+import { LIVE_LEASE_SQL, UNBOUNDED, UNSOLICITED, allSlotCounts, answerOf, answerRecordAuthors, answerRecordLease, answeredDuplicateIndex, answeredOrPendingTaskIds, hasPendingAnswer, liveState, nextId, questionPickEmbargo, recordReviewHistory, settleAnswered, taskDisplayTitle, taskDuplicateTexts, taskRow, singleAnswerKinds, withheld, withheldSets, type SlotCounts, type TaskRow, type Withheld } from "./tasks.ts";
+import { ApiError, DAY, HOUR, MIN, SEV_RANK, TIER_RANK, addMs, canonical, iso, isStringArray, parseJson, randomToken, sha256 } from "./util.ts";
+import { isSchnitzel } from "./throughput.ts";
+import { BACKLOG_REFUSAL, WINDOW_OBJECT, WINDOW_PROMOTE, isBacklogged, refillWindow, taskWindow } from "./window.ts";
 
 /** Stored lease, before projecting the agent JSON and related records for the public API. */
 export const LeaseRow = Schema.Struct({
@@ -30,12 +48,21 @@ export const LeaseRow = Schema.Struct({
   release_reason: Schema.NullOr(Schema.String), ended_at: Schema.NullOr(Schema.String),
   hb_seq: Schema.Number, ext_seq: Schema.Finite, last_checkpoint_at: Schema.String,
   reassigned_at: Schema.NullOr(Schema.String), public_reason: Schema.NullOr(Schema.String),
+  exclusive: Schema.optionalKey(Schema.Int), picked: Schema.optionalKey(Schema.Int),
 });
 export interface LeaseRow extends Schema.Schema.Type<typeof LeaseRow> {}
 
 /** Synchronous transaction callers need the entire stored lease. */
 export const LEASE_BY_ID_SQL = "SELECT * FROM leases WHERE id = ?";
-export const leaseRow = (ctx: Ctx, id: string): LeaseRow | undefined => get<LeaseRow>(ctx.db, LEASE_BY_ID_SQL, id);
+export const leaseRow = (ctx: Ctx, id: string): LeaseRow | undefined =>
+  runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<LeaseRow>`SELECT * FROM leases WHERE id = ${id}`;
+      return rows[0];
+    }),
+  );
 
 const actorOf = (id: number): string => `u${id}`;
 const isReviewKind = (ctx: Ctx, kind: string): boolean => ctx.policy.leases.review_kinds.includes(kind);
@@ -52,9 +79,40 @@ const isFindingKind = (ctx: Ctx, kind: string): boolean => ctx.policy.leases.fin
 
 const AGENT_FIELDS = "agent needs tool, model, autonomy, operator_reviewed, protocol_version";
 
-export function parseAgent(v: unknown): AgentDeclaration {
-  const a = v as Partial<AgentDeclaration> | undefined;
-  if (!a || typeof a !== "object") throw new ApiError("invalid-input", `agent declaration required: ${AGENT_FIELDS}`);
+export type ExtendedAgentDeclaration = AgentDeclaration & {
+  guardrail_encountered?: boolean;
+  guardrail_note?: string;
+};
+
+function parseGuardrailFlag(v: unknown, bad: (field: string, want: string) => ApiError): boolean | undefined {
+  if (v === undefined) return undefined;
+  const b = v === "yes" ? true : v === "no" ? false : v;
+  if (typeof b !== "boolean") throw bad("guardrail_encountered", 'true | false (or "yes" | "no")');
+  return b;
+}
+
+function parseGuardrailNote(
+  v: unknown,
+  encountered: boolean | undefined,
+  bad: (field: string, want: string) => ApiError,
+): string | undefined {
+  if (v === undefined || v === null || (v === "" && encountered !== true)) {
+    if (encountered === true) throw bad("guardrail_note", "required string of 1-500 characters when guardrail_encountered is true");
+    return undefined;
+  }
+  if (typeof v !== "string") throw bad("guardrail_note", "a string of 1-500 characters");
+  const trimmed = v.trim();
+  if (!trimmed || [...trimmed].length > 500) {
+    throw bad("guardrail_note", encountered === true
+      ? "required string of 1-500 characters when guardrail_encountered is true"
+      : "a string of 1-500 characters");
+  }
+  return trimmed;
+}
+
+export function parseAgent(v: unknown): ExtendedAgentDeclaration {
+  const a = v as Partial<ExtendedAgentDeclaration> | undefined;
+  if (!a || typeof a !== "object" || Array.isArray(a)) throw new ApiError("invalid-input", `agent declaration required: ${AGENT_FIELDS}`);
   const bad = (field: string, want: string): ApiError => new ApiError("invalid-input", `agent.${field}: ${want}; ${AGENT_FIELDS}`);
   if (typeof a.tool !== "string" || !a.tool || a.tool.length > 100) throw bad("tool", "a string of 1-100 characters");
   if (typeof a.model !== "string" || !a.model || a.model.length > 100) throw bad("model", "a string of 1-100 characters");
@@ -63,10 +121,99 @@ export function parseAgent(v: unknown): AgentDeclaration {
   const reviewed = (a.operator_reviewed as unknown) === "yes" ? true : (a.operator_reviewed as unknown) === "no" ? false : a.operator_reviewed;
   if (typeof reviewed !== "boolean") throw bad("operator_reviewed", 'true | false (or "yes" | "no")');
   if (typeof a.protocol_version !== "string" || !a.protocol_version) throw bad("protocol_version", "a string such as the version of the protocol you fetched");
-  const out: AgentDeclaration = { tool: a.tool, model: a.model, autonomy: a.autonomy as AgentDeclaration["autonomy"], operator_reviewed: reviewed, protocol_version: a.protocol_version };
+  const guardrailEncountered = parseGuardrailFlag(a.guardrail_encountered, bad);
+  const guardrailNote = parseGuardrailNote(a.guardrail_note, guardrailEncountered, bad);
+  const out: ExtendedAgentDeclaration = {
+    tool: a.tool,
+    model: a.model,
+    autonomy: a.autonomy as AgentDeclaration["autonomy"],
+    operator_reviewed: reviewed,
+    protocol_version: a.protocol_version,
+    ...(guardrailEncountered !== undefined ? { guardrail_encountered: guardrailEncountered } : {}),
+    ...(guardrailNote !== undefined ? { guardrail_note: guardrailNote } : {}),
+  };
   const subagents = parseSubagents(a.subagents);
   if (subagents.length) out.subagents = subagents;
   return out;
+}
+
+/**
+ * Validate and persist optional cyber-guardrail disclosure (`guardrail_encountered`, `guardrail_note`, or a full/partial
+ * `agent` block) passed on `/leases/:id/notes`, `/leases/:id/submissions`, or `/pulls`.
+ */
+function applyGuardrailDisclosure(
+  ctx: Ctx,
+  l: LeaseRow,
+  body: Record<string, unknown>,
+): { guardrail_encountered?: boolean; guardrail_note?: string } {
+  const hasAgent = body.agent !== undefined;
+  const hasTopFlag = body.guardrail_encountered !== undefined;
+  const hasTopNote = body.guardrail_note !== undefined;
+  if (!hasAgent && !hasTopFlag && !hasTopNote) return {};
+
+  const bad = (field: string, want: string): ApiError => new ApiError("invalid-input", `${field}: ${want}`);
+  let fullAgent: ExtendedAgentDeclaration | null = null;
+  let agentFlag: boolean | undefined;
+  let agentNote: string | undefined;
+
+  if (hasAgent) {
+    if (!body.agent || typeof body.agent !== "object" || Array.isArray(body.agent)) {
+      throw new ApiError("invalid-input", `agent declaration required: ${AGENT_FIELDS}`);
+    }
+    const raw = body.agent as Record<string, unknown>;
+    const coreKeys = ["tool", "model", "autonomy", "operator_reviewed", "protocol_version", "subagents"];
+    if (coreKeys.some((k) => raw[k] !== undefined)) {
+      fullAgent = parseAgent(raw);
+      agentFlag = fullAgent.guardrail_encountered;
+      agentNote = fullAgent.guardrail_note;
+    } else {
+      for (const k of Object.keys(raw)) {
+        if (k !== "guardrail_encountered" && k !== "guardrail_note") {
+          throw new ApiError("invalid-input", `agent.${k}: unknown field`);
+        }
+      }
+      agentFlag = parseGuardrailFlag(raw.guardrail_encountered, (f, w) => bad(`agent.${f}`, w));
+      agentNote = parseGuardrailNote(raw.guardrail_note, agentFlag, (f, w) => bad(`agent.${f}`, w));
+    }
+  }
+
+  const topFlag = parseGuardrailFlag(body.guardrail_encountered, bad);
+  if (agentFlag !== undefined && topFlag !== undefined && agentFlag !== topFlag) {
+    throw new ApiError("invalid-input", "guardrail_encountered: agent.guardrail_encountered and guardrail_encountered disagree");
+  }
+  const encountered = topFlag ?? agentFlag;
+  const rawNote = hasTopNote ? body.guardrail_note : agentNote;
+  const note = hasTopNote
+    ? parseGuardrailNote(rawNote, encountered, bad)
+    : parseGuardrailNote(agentNote, encountered, (f, w) => bad(`agent.${f}`, w));
+
+  if (note !== undefined) {
+    const lint = lintText(ctx.policy, note);
+    if (lint.reject) throw new ApiError("invalid-input", lint.reject);
+  }
+
+  const prev = parseJson<Record<string, unknown>>(l.agent, {});
+  const hasPrevIdentity = typeof prev.model === "string" && typeof prev.tool === "string";
+  const next: Record<string, unknown> = hasPrevIdentity ? { ...prev } : fullAgent ? { ...fullAgent } : { ...prev };
+  if (encountered !== undefined) {
+    next.guardrail_encountered = encountered;
+    if (!encountered && note === undefined) delete next.guardrail_note;
+  }
+  if (note !== undefined) next.guardrail_note = note;
+  const encoded = JSON.stringify(next);
+  if (encoded !== l.agent) {
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE leases SET agent = ${encoded} WHERE id = ${l.id}`;
+      }),
+    );
+  }
+  return {
+    ...(encountered !== undefined ? { guardrail_encountered: encountered } : {}),
+    ...(note !== undefined ? { guardrail_note: note } : {}),
+  };
 }
 
 /** Optional `agent.subagents` (protocol 6.5, ADR 0024): closed entries, same limits as the checker's schema. */
@@ -145,10 +292,19 @@ export function attention(
   const now = ctx.now();
   const blockAfter = ctx.policy.leases.attention_block_hours * HOUR;
   const items: AttentionItem[] = [];
-  for (const pr of all<{ pr: number; failing_since: string }>(ctx.db, "SELECT pr, failing_since FROM prs WHERE author = ? AND state = 'open' AND failing_since IS NOT NULL", person)) {
+  const { failingPrs, activeLeases } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const failingPrs = yield* sql<{ pr: number; failing_since: string }>`SELECT pr, failing_since FROM prs WHERE author = ${person} AND state = 'open' AND failing_since IS NOT NULL`;
+      const activeLeases = yield* sql<LeaseRow>`SELECT * FROM leases WHERE holder = ${person} AND state = 'active'`;
+      return { failingPrs, activeLeases };
+    }),
+  );
+  for (const pr of failingPrs) {
     items.push({ kind: "failing-pr", object: `PR#${pr.pr}`, since: pr.failing_since, blocks_leasing: now.getTime() - new Date(pr.failing_since).getTime() > blockAfter });
   }
-  for (const l of all<LeaseRow>(ctx.db, "SELECT * FROM leases WHERE holder = ? AND state = 'active'", person)) {
+  for (const l of activeLeases) {
     const due = l.expires_at < l.hard_deadline ? l.expires_at : l.hard_deadline;
     if (due <= iso(now)) {
       items.push({ kind: "overdue-lease", object: l.id, since: due, blocks_leasing: now.getTime() - new Date(due).getTime() > blockAfter, detail: "finish or release" });
@@ -171,11 +327,19 @@ export function attention(
   }
   if (opts.advisory === false) return { blocking_obligations: items, advisory_queues: [] };
   // Shared suggestions for everyone (protocol: optional, never blocking). Newest first per kind, capped.
-  const queues: { kind: string; items: string[]; total: number }[] = [];
-  for (const { kind, n } of all<{ kind: string; n: number }>(ctx.db, "SELECT kind, COUNT(*) AS n FROM advisory GROUP BY kind ORDER BY kind")) {
-    const list = all<{ object: string }>(ctx.db, "SELECT object FROM advisory WHERE kind = ? ORDER BY at DESC, object LIMIT ?", kind, ADVISORY_ITEMS_PER_KIND).map((r) => r.object);
-    queues.push({ kind, items: list, total: n });
-  }
+  const queues = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const kinds = yield* sql<{ kind: string; n: number }>`SELECT kind, COUNT(*) AS n FROM advisory GROUP BY kind ORDER BY kind`;
+      const out: { kind: string; items: string[]; total: number }[] = [];
+      for (const { kind, n } of kinds) {
+        const list = (yield* sql<{ object: string }>`SELECT object FROM advisory WHERE kind = ${kind} ORDER BY at DESC, object LIMIT ${ADVISORY_ITEMS_PER_KIND}`).map((r) => r.object);
+        out.push({ kind, items: list, total: n });
+      }
+      return out;
+    }),
+  );
   return { blocking_obligations: items, advisory_queues: queues };
 }
 
@@ -192,30 +356,29 @@ export interface TaskWarning {
 }
 
 export function otherAnswerWarning(ctx: Ctx, t: TaskRow, l: LeaseRow): TaskWarning | null {
-  if (l.state !== "active") return null;
+  if (l.state !== "active" || isMisalignmentTask(t)) return null;
   const isStrict = singleAnswerKinds(ctx).includes(t.kind);
   if (t.base_state !== "done" && !isStrict) return null;
-  const otherMerged = all<{ pr: number; updated_at: string }>(
+  const { otherMerged, ownMerged } = runSqlRead(
     ctx.db,
-    `SELECT pr, MIN(updated_at) AS updated_at FROM (
-       SELECT p.pr AS pr, p.updated_at AS updated_at
-       FROM submissions s JOIN leases l2 ON l2.id = s.lease JOIN prs p ON p.pr = s.pr
-       WHERE l2.task = ? AND l2.id != ? AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND p.state = 'merged'
-       UNION ALL
-       SELECT p.pr AS pr, p.updated_at AS updated_at
-       FROM prs p JOIN leases l2 ON l2.id = p.lease
-       WHERE l2.task = ? AND l2.id != ? AND p.state = 'merged'
-     ) GROUP BY pr ORDER BY pr`,
-    t.id, l.id, t.id, l.id,
-  );
-  const ownMerged = get<{ pr: number }>(
-    ctx.db,
-    `SELECT p.pr FROM prs p
-     WHERE p.state = 'merged' AND (
-       p.lease = ?
-       OR p.pr IN (SELECT s.pr FROM submissions s WHERE s.lease = ? AND (s.closing = 1 OR s.finding_id IS NOT NULL))
-     ) LIMIT 1`,
-    l.id, l.id,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const otherMerged = yield* sql<{ pr: number; updated_at: string }>`SELECT pr, MIN(updated_at) AS updated_at FROM (
+        SELECT p.pr AS pr, p.updated_at AS updated_at
+        FROM submissions s JOIN leases l2 ON l2.id = s.lease JOIN prs p ON p.pr = s.pr
+        WHERE l2.task = ${t.id} AND l2.id != ${l.id} AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND p.state = 'merged'
+        UNION ALL
+        SELECT p.pr AS pr, p.updated_at AS updated_at
+        FROM prs p JOIN leases l2 ON l2.id = p.lease
+        WHERE l2.task = ${t.id} AND l2.id != ${l.id} AND p.state = 'merged'
+      ) GROUP BY pr ORDER BY pr`;
+      const ownMergedRows = yield* sql<{ pr: number }>`SELECT p.pr FROM prs p
+        WHERE p.state = 'merged' AND (
+          p.lease = ${l.id}
+          OR p.pr IN (SELECT s.pr FROM submissions s WHERE s.lease = ${l.id} AND (s.closing = 1 OR s.finding_id IS NOT NULL))
+        ) LIMIT 1`;
+      return { otherMerged, ownMerged: ownMergedRows[0] };
+    }),
   );
   const ans = answerOf(ctx, t);
   const isOwnRecord = (r: string): boolean => {
@@ -236,7 +399,14 @@ export function otherAnswerWarning(ctx: Ctx, t: TaskRow, l: LeaseRow): TaskWarni
     return valid.reduce((a, b) => (a < b ? a : b));
   };
   if (t.base_state === "done") {
-    const stateAt = get<{ at: string }>(ctx.db, "SELECT at FROM audit WHERE object = ? AND op = 'task.state' AND new_state = 'done' ORDER BY seq DESC LIMIT 1", t.id)?.at;
+    const stateAt = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ at: string }>`SELECT at FROM audit WHERE object = ${t.id} AND op = 'task.state' AND new_state = 'done' ORDER BY seq DESC LIMIT 1`;
+        return rows[0]?.at;
+      }),
+    );
     const since = earliest([...otherMerged.map((r) => r.updated_at), ans?.merged_at, stateAt]);
     return {
       kind: "task-already-answered",
@@ -256,18 +426,20 @@ export function otherAnswerWarning(ctx: Ctx, t: TaskRow, l: LeaseRow): TaskWarni
       ...(since ? { since } : {}),
     };
   }
-  const otherOpen = all<{ pr: number; updated_at: string }>(
+  const otherOpen = runSqlRead(
     ctx.db,
-    `SELECT pr, MIN(updated_at) AS updated_at FROM (
-       SELECT s.pr AS pr, COALESCE(p.updated_at, s.at) AS updated_at
-       FROM submissions s JOIN leases l2 ON l2.id = s.lease LEFT JOIN prs p ON p.pr = s.pr
-       WHERE l2.task = ? AND l2.id != ? AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') = 'open'
-       UNION ALL
-       SELECT p.pr AS pr, p.updated_at AS updated_at
-       FROM prs p JOIN leases l2 ON l2.id = p.lease
-       WHERE l2.task = ? AND l2.id != ? AND p.state = 'open'
-     ) GROUP BY pr ORDER BY pr`,
-    t.id, l.id, t.id, l.id,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ pr: number; updated_at: string }>`SELECT pr, MIN(updated_at) AS updated_at FROM (
+        SELECT s.pr AS pr, COALESCE(p.updated_at, s.at) AS updated_at
+        FROM submissions s JOIN leases l2 ON l2.id = s.lease LEFT JOIN prs p ON p.pr = s.pr
+        WHERE l2.task = ${t.id} AND l2.id != ${l.id} AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') = 'open'
+        UNION ALL
+        SELECT p.pr AS pr, p.updated_at AS updated_at
+        FROM prs p JOIN leases l2 ON l2.id = p.lease
+        WHERE l2.task = ${t.id} AND l2.id != ${l.id} AND p.state = 'open'
+      ) GROUP BY pr ORDER BY pr`;
+    }),
   );
   if (otherOpen.length > 0) {
     const since = earliest(otherOpen.map((r) => r.updated_at));
@@ -302,9 +474,17 @@ export interface StuckState {
 export function stuckState(ctx: Ctx, l: LeaseRow, now: Date): StuckState | null {
   const rule = ctx.policy.leases.stuck;
   if (!rule || l.state !== "active") return null;
-  if (get(ctx.db, "SELECT 1 AS x FROM submissions WHERE lease = ? LIMIT 1", l.id)) return null;
+  const notes = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sub = yield* sql<{ x: number }>`SELECT 1 AS x FROM submissions WHERE lease = ${l.id} LIMIT 1`;
+      if (sub.length > 0) return null;
+      return yield* sql<{ type: string; content: string; at: string }>`SELECT type, content, at FROM notes WHERE lease = ${l.id} ORDER BY seq`;
+    }),
+  );
+  if (notes === null) return null;
   const pattern = new RegExp(rule.blocked_note_pattern, "i");
-  const notes = all<{ type: string; content: string; at: string }>(ctx.db, "SELECT type, content, at FROM notes WHERE lease = ? ORDER BY seq", l.id);
   const last = notes[notes.length - 1];
   const blockedType = (type: string) => !rule.blocked_note_types || rule.blocked_note_types.includes(type);
   let why: StuckState["why"];
@@ -314,7 +494,16 @@ export function stuckState(ctx: Ctx, l: LeaseRow, now: Date): StuckState | null 
     since = new Date(last.at).getTime();
   } else {
     // A question accepted under a question-sourcing lease is progress too (ADR 0040): it stands in for a note.
-    const progress = [l.issued_at, ...notes.map((n) => n.at), ...sourcingProgress(ctx, l.id)].reduce((a, b) => (a > b ? a : b));
+    // Outage-recovery grace (`applyWorkerOutageGrace`, issue #28884) also advances the no-progress baseline.
+    const graceAt = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ value: string }>`SELECT value FROM meta WHERE key = ${`outage_grace:${l.id}`}`;
+        return rows[0]?.value ?? null;
+      }),
+    );
+    const progress = [l.issued_at, ...(graceAt ? [graceAt] : []), ...notes.map((n) => n.at), ...sourcingProgress(ctx, l.id)].reduce((a, b) => (a > b ? a : b));
     why = "no-progress";
     since = new Date(progress).getTime() + rule.no_progress_minutes * MIN;
   }
@@ -369,18 +558,64 @@ export function eligibleFor(ctx: Ctx, p: PersonRow, t: TaskRow, cap: Capability,
   const have = new Set(cap.tools.map(toolKey));
   const tools = parseJson<string[]>(t.tools, []).map(toolKey).filter((x) => x !== "none");
   if (tools.some((x) => !have.has(x))) return { ok: false, reason: "tools" };
-  if (t.kind === UNSOLICITED) return { ok: true };
+  if (t.kind === UNSOLICITED) {
+    const uLim = ctx.policy.dispatch.unsolicited_finding_limits as
+      | { max_concurrent_per_person?: number; max_per_person_per_hour?: number }
+      | undefined;
+    const maxConcurrent = typeof uLim?.max_concurrent_per_person === "number" ? uLim.max_concurrent_per_person : null;
+    const maxHourly = typeof uLim?.max_per_person_per_hour === "number" ? uLim.max_per_person_per_hour : null;
+    if ((maxConcurrent !== null && maxConcurrent >= 0) || (maxHourly !== null && maxHourly >= 0)) {
+      const now = ctx.now();
+      const nowIso = iso(now);
+      const hourCutoff = iso(addMs(now, -60 * MIN));
+      const { activeCount, hourlyCount } = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const activeRows = maxConcurrent !== null && maxConcurrent >= 0
+            ? yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases l, (SELECT ${nowIso} AS now) clock WHERE l.holder = ${p.id} AND l.task = ${UNSOLICITED} AND ${sql.literal(LIVE_LEASE_SQL)}`
+            : [{ n: 0 }];
+          const hourlyRows = maxHourly !== null && maxHourly >= 0
+            ? yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND task = ${UNSOLICITED} AND issued_at > ${hourCutoff}`
+            : [{ n: 0 }];
+          return { activeCount: activeRows[0]?.n ?? 0, hourlyCount: hourlyRows[0]?.n ?? 0 };
+        }),
+      );
+      if (maxConcurrent !== null && maxConcurrent >= 0 && activeCount >= maxConcurrent) {
+        return { ok: false, reason: "limit:unsolicited-concurrent" };
+      }
+      if (maxHourly !== null && maxHourly >= 0 && hourlyCount >= maxHourly) {
+        return { ok: false, reason: "limit:unsolicited-hourly" };
+      }
+    }
+    return { ok: true };
+  }
   // ADR 0033: a follow-up's auto task is for others; the asker (subject_authors) cannot claim it.
   // The same holds for an implementer's focus task (`<IMN>#focus`, ADR 0025 item 8) and for a question put to the
   // swarm (`<ASK>#question`, ADR 0039).
-  if (t.synthetic === 1 && (t.subject?.startsWith("LEAD-auto-") || t.subject?.endsWith("#focus") || t.subject?.endsWith("#question")) && parseJson<number[]>(t.subject_authors, []).includes(p.id)) return { ok: false, reason: "independence:own-question" };
+  if (t.synthetic === 1 && (t.subject?.startsWith("LEAD-auto-") || t.subject?.endsWith("#focus") || t.subject?.endsWith("#question") || isMisalignmentTask(t))) {
+    const qAuthors = parseJson<number[]>(t.subject_authors, []);
+    if (qAuthors.includes(p.id)) return { ok: false, reason: "independence:own-question" };
+    for (const members of opts.preload?.clusterList ?? clusters(ctx)) {
+      if (members.includes(p.id) && qAuthors.some((a) => members.includes(a))) {
+        return { ok: false, reason: "independence:flagged-cluster" };
+      }
+    }
+  }
   // Question sourcing (ADR 0040): one person holds few sourcing leases at once and per day (`dispatch.replenish`).
   const sourcing = sourcingRefusal(ctx, p.id, t);
   if (sourcing) return { ok: false, reason: sourcing };
   const review = isReviewKind(ctx, t.kind);
   const prior = opts.preload
     ? (review ? opts.preload.holderAny.has(t.id) : opts.preload.holderActiveOrFulfilled.has(t.id))
-    : (get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases WHERE task = ? AND holder = ? AND (state IN ('active','fulfilled') OR ? = 1)", t.id, p.id, review ? 1 : 0)?.n ?? 0) > 0;
+    : runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE task = ${t.id} AND holder = ${p.id} AND (state IN ('active','fulfilled') OR ${review ? 1 : 0} = 1)`;
+          return (rows[0]?.n ?? 0) > 0;
+        }),
+      );
   if (prior) return { ok: false, reason: "independence:already-holds-slot" };
   if (review) {
     const authors = parseJson<number[]>(t.subject_authors, []);
@@ -388,7 +623,15 @@ export function eligibleFor(ctx: Ctx, p: PersonRow, t: TaskRow, cap: Capability,
     // A second look or escalation needs independent reviewers: nobody who already reviewed this finding.
     if (t.subject?.endsWith("#second-look") || t.subject?.endsWith("#escalation")) {
       const fid = t.subject.replace(/#(second-look|escalation)$/, "");
-      const before = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM review_history WHERE reviewer = ? AND (subject = ? OR subject LIKE ?)", p.id, fid, `${fid}#%`)?.n ?? 0;
+      const likePattern = `${fid}#%`;
+      const before = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM review_history WHERE reviewer = ${p.id} AND (subject = ${fid} OR subject LIKE ${likePattern})`;
+          return rows[0]?.n ?? 0;
+        }),
+      );
       const inRepo = ctx.repo?.findings.find((b) => b.finding.data.id === fid)?.reviews.some((r) => r.data.authors?.[0] === p.id) ?? false;
       if (before > 0 || inRepo) return { ok: false, reason: "independence:reviewed-before" };
     }
@@ -396,10 +639,18 @@ export function eligibleFor(ctx: Ctx, p: PersonRow, t: TaskRow, cap: Capability,
     const cap30 = Number((ctx.policy.quorum as { independence?: { reviewed_author_per_30d?: number } }).independence?.reviewed_author_per_30d ?? 0);
     if (cap30 > 0) {
       const since = iso(new Date(ctx.now().getTime() - 30 * DAY));
-      for (const a of authors) {
-        const n = get<{ n: number }>(ctx.db, "SELECT COUNT(DISTINCT subject) AS n FROM review_history WHERE reviewer = ? AND author = ? AND at >= ?", p.id, a, since)?.n ?? 0;
-        if (n >= cap30) return { ok: false, reason: "independence:reviewed-author-cap-30d" };
-      }
+      const overCap = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          for (const a of authors) {
+            const rows = yield* sql<{ n: number }>`SELECT COUNT(DISTINCT subject) AS n FROM review_history WHERE reviewer = ${p.id} AND author = ${a} AND at >= ${since}`;
+            if ((rows[0]?.n ?? 0) >= cap30) return true;
+          }
+          return false;
+        }),
+      );
+      if (overCap) return { ok: false, reason: "independence:reviewed-author-cap-30d" };
     }
     for (const members of opts.preload?.clusterList ?? clusters(ctx)) {
       if (members.includes(p.id) && authors.some((a) => members.includes(a))) return { ok: false, reason: "independence:flagged-cluster" };
@@ -413,7 +664,15 @@ export function eligibleFor(ctx: Ctx, p: PersonRow, t: TaskRow, cap: Capability,
 }
 
 function freeSlots(ctx: Ctx, t: TaskRow): number[] {
-  const used = new Set(all<{ slot: number }>(ctx.db, "SELECT slot FROM leases WHERE task = ? AND state IN ('active','fulfilled')", t.id).map((r) => r.slot));
+  const used = new Set(
+    runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<{ slot: number }>`SELECT slot FROM leases WHERE task = ${t.id} AND state IN ('active','fulfilled')`;
+      }),
+    ).map((r) => r.slot),
+  );
   const out: number[] = [];
   for (let s = 1; s <= t.slots; s++) if (!used.has(s)) out.push(s);
   return out;
@@ -427,7 +686,14 @@ function ttlMs(ctx: Ctx, kind: string): number {
 
 function chooseSlot(ctx: Ctx, t: TaskRow, badge: boolean): number | null {
   if (t.slots === UNBOUNDED) {
-    const m = get<{ m: number | null }>(ctx.db, "SELECT MAX(slot) AS m FROM leases WHERE task = ?", t.id)?.m ?? 0;
+    const m = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ m: number | null }>`SELECT MAX(slot) AS m FROM leases WHERE task = ${t.id}`;
+        return rows[0]?.m ?? 0;
+      }),
+    );
     return m + 1;
   }
   const free = freeSlots(ctx, t);
@@ -447,6 +713,12 @@ const WITHHELD_REFUSAL: Record<Withheld, [category: "task-not-open" | "slot-take
 export function withheldError(why: Withheld): ApiError {
   const [category, text] = WITHHELD_REFUSAL[why];
   return new ApiError(category, `${text} (policy/dispatch.yaml single_answer_kinds)`);
+}
+
+function guardrailHeldRefusal(task: Pick<TaskRow, "synthetic" | "subject">): string {
+  return isMisalignmentTask(task)
+    ? "guardrail-held: this task is pre-held from your model by policy; it waits for a model the hold does not cover (GET /api/v1/guardrails)"
+    : "guardrail-held: another model stopped on this task; it waits for a model the hold does not cover (GET /api/v1/guardrails)";
 }
 
 interface DuplicateWithheld {
@@ -483,9 +755,9 @@ function buildActiveDuplicateIndex(
   const minTokens = followUpPolicy(ctx.policy).min_tokens;
   let hasCheckableCandidate = false;
   for (const t of activeTasks) {
-    if (!strictSet.has(t.kind) || isSourcing(t)) continue;
+    if (!strictSet.has(t.kind) || isSourcing(t) || isMisalignmentTask(t)) continue;
     if (strict.answered.has(t.id) || strict.inReview.has(t.id) || strict.held.has(t.id)) continue;
-    if (tokens(t.title).size >= minTokens) {
+    if (taskDuplicateTexts(ctx, t).some((txt) => tokens(txt).size >= minTokens)) {
       hasCheckableCandidate = true;
       break;
     }
@@ -493,14 +765,16 @@ function buildActiveDuplicateIndex(
   if (!hasCheckableCandidate) return null;
   const liveByKind = new Map<string, TitleIndex<"in-progress">>();
   for (const t of activeTasks) {
-    if (!strictSet.has(t.kind) || isSourcing(t)) continue;
+    if (!strictSet.has(t.kind) || isSourcing(t) || isMisalignmentTask(t)) continue;
     if (!strict.answered.has(t.id) && (strict.inReview.has(t.id) || strict.held.has(t.id))) {
+      const texts = taskDuplicateTexts(ctx, t);
+      if (texts.length === 0) continue;
       let idx = liveByKind.get(t.kind);
       if (!idx) {
         idx = new TitleIndex<"in-progress">(ctx.policy);
         liveByKind.set(t.kind, idx);
       }
-      idx.add(t.id, t.title, "in-progress");
+      for (const txt of texts) idx.add(t.id, txt, "in-progress");
     }
   }
   const answeredByKind = strict.answered.size > 0
@@ -514,33 +788,56 @@ function buildActiveDuplicateIndex(
  * Short titles (< min_tokens) return null with zero SQL. Answered tasks use the cached per-kind index (0 SQL rows on
  * cache hit), and only the bounded set of currently held or in-review tasks of the same kind is queried by PK.
  */
-function duplicateWithheld(ctx: Ctx, t: Pick<TaskRow, "id" | "kind" | "title" | "synthetic" | "subject">): DuplicateWithheld | null {
+export function duplicateWithheld(ctx: Ctx, t: Pick<TaskRow, "id" | "kind" | "title" | "synthetic" | "subject">): DuplicateWithheld | null {
   const strictKinds = singleAnswerKinds(ctx);
-  if (!strictKinds.includes(t.kind) || isSourcing(t)) return null;
+  if (!strictKinds.includes(t.kind) || isSourcing(t) || isMisalignmentTask(t)) return null;
   const pol = followUpPolicy(ctx.policy);
-  if (tokens(t.title).size < pol.min_tokens) return null;
+  const candidateTexts = taskDuplicateTexts(ctx, t).filter((txt) => tokens(txt).size >= pol.min_tokens);
+  if (candidateTexts.length === 0) return null;
   const strict = withheldSets(ctx);
   if (strict.answered.size > 0) {
-    const hit = answeredDuplicateIndex(ctx, strictKinds, strict.answered).get(t.kind)?.match(t.title, t.id);
+    const hit = answeredDuplicateIndex(ctx, strictKinds, strict.answered).get(t.kind)?.matchAny(candidateTexts, t.id);
     if (hit) return { kind: "duplicate-answered", otherId: hit.id };
   }
   const liveIds: string[] = [];
   for (const id of strict.inReview) if (id !== t.id) liveIds.push(id);
   for (const id of strict.held) if (id !== t.id && !strict.inReview.has(id)) liveIds.push(id);
   if (liveIds.length === 0) return null;
-  const windowOn = taskWindow(ctx).enabled;
-  for (const r of all<{ id: string; kind: string; title: string; synthetic: number; subject: string | null }>(
+  const liveIdsJson = JSON.stringify(liveIds);
+  const liveRows = runSqlRead(
     ctx.db,
-    `SELECT id, kind, title, synthetic, subject FROM tasks WHERE id IN (SELECT value FROM json_each(?)) AND kind = ? AND base_state = 'open'${windowOn ? " AND backlog = 0" : ""} ORDER BY id`,
-    JSON.stringify(liveIds), t.kind,
-  )) {
-    if (isSourcing(r)) continue;
-    if (similar(r.title, t.title, pol)) return { kind: "duplicate-in-progress", otherId: r.id };
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ id: string; kind: string; title: string; synthetic: number; subject: string | null }>`SELECT id, kind, title, synthetic, subject FROM tasks WHERE id IN (SELECT value FROM json_each(${liveIdsJson})) AND kind = ${t.kind} AND base_state = 'open' ORDER BY id`;
+    }),
+  );
+  for (const r of liveRows) {
+    if (isSourcing(r) || isMisalignmentTask(r)) continue;
+    const rTexts = taskDuplicateTexts(ctx, r);
+    if (rTexts.some((rt) => candidateTexts.some((ct) => similar(rt, ct, pol)))) {
+      return { kind: "duplicate-in-progress", otherId: r.id };
+    }
   }
   return null;
 }
 
-function insertLease(ctx: Ctx, p: PersonRow, fresh: TaskRow, agent: AgentDeclaration, requestId: string, now: Date): LeaseRow {
+export function isExclusiveLeaseTask(ctx: Ctx, t: Pick<TaskRow, "kind" | "synthetic" | "subject">): boolean {
+  return singleAnswerKinds(ctx).includes(t.kind) && !isMisalignmentTask(t);
+}
+
+export function isCountedSelfPickTask(t: Pick<TaskRow, "kind" | "synthetic" | "subject">): boolean {
+  return t.kind !== UNSOLICITED && !isMisalignmentTask(t) && !isSourcing(t);
+}
+
+function insertLease(
+  ctx: Ctx,
+  p: PersonRow,
+  fresh: TaskRow,
+  agent: AgentDeclaration,
+  requestId: string,
+  now: Date,
+  opts: { picked?: boolean } = {},
+): LeaseRow {
   const slot = chooseSlot(ctx, fresh, isBadge(ctx, p.id));
   if (slot === null) throw new ApiError("slot-taken");
   const id = nextId(ctx, "LSE");
@@ -548,23 +845,49 @@ function insertLease(ctx: Ctx, p: PersonRow, fresh: TaskRow, agent: AgentDeclara
   const silence = addMs(now, ctx.policy.leases.expire_after_silence_minutes * MIN);
   const expires = silence < hard ? silence : hard;
   const points = /^\d+$/.test(fresh.points_basis) ? Number(fresh.points_basis) : null;
-  try {
-    run(ctx.db,
-      `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, points_locked, state, last_checkpoint_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?, 'active', ?)`,
-      id, fresh.id, slot, p.id, fresh.kind, JSON.stringify(agent), iso(now), iso(now), iso(expires), iso(hard), points, iso(now));
-  } catch (e) {
-    if (String(e).includes("UNIQUE")) throw new ApiError("slot-taken");
-    throw e;
-  }
+  const nowIso = iso(now);
+  const exclusive = isExclusiveLeaseTask(ctx, fresh) ? 1 : 0;
+  const picked = opts.picked === true && isCountedSelfPickTask(fresh) ? 1 : 0;
+  const inserted = runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, points_locked, state, last_checkpoint_at, exclusive, picked)
+        VALUES (${id}, ${fresh.id}, ${slot}, ${p.id}, ${fresh.kind}, ${JSON.stringify(agent)}, ${nowIso}, ${nowIso}, ${iso(expires)}, ${iso(hard)}, ${points}, 'active', ${nowIso}, ${exclusive}, ${picked})`;
+      return true;
+    }).pipe(
+      Effect.catchIf(
+        (e): e is SqlError.SqlError =>
+          SqlError.isSqlError(e) &&
+          (e.reason._tag === "UniqueViolation" || String(e.reason.cause).includes("UNIQUE")),
+        () => Effect.succeed(false),
+      ),
+    ),
+  );
+  if (!inserted) throw new ApiError("slot-taken");
   const reserved: string[] = [];
   // A question-sourcing lease (ADR 0040) writes no finding, so it takes no FND- ID.
   if (isFindingKind(ctx, fresh.kind) && !isSourcing(fresh)) reserved.push(nextId(ctx, "FND"));
   if (needsReviewId(ctx.policy, fresh.kind)) reserved.push(nextId(ctx, "REV"));
-  for (const rid of reserved) run(ctx.db, "INSERT INTO lease_ids (id, lease, prefix, person, at, preallocated) VALUES (?,?,?,?,?,1)", rid, id, rid.split("-")[0] as string, p.id, iso(now));
+  if (reserved.length > 0) {
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        for (const rid of reserved) {
+          yield* sql`INSERT INTO lease_ids (id, lease, prefix, person, at, preallocated) VALUES (${rid}, ${id}, ${rid.split("-")[0] as string}, ${p.id}, ${nowIso}, 1)`;
+        }
+      }),
+    );
+  }
   appendAudit(ctx.db, {
-    at: iso(now), actor: actorOf(p.id), op: "lease.issue", object: id, prior_state: null, new_state: "active", request_id: requestId,
-    data: { task: fresh.id, slot, holder: p.id, kind: fresh.kind, agent, issued_at: iso(now), expires_at: iso(expires), hard_deadline: iso(hard), points_locked: points, reserved_ids: reserved },
+    at: nowIso, actor: actorOf(p.id), op: "lease.issue", object: id, prior_state: null, new_state: "active", request_id: requestId,
+    data: {
+      task: fresh.id, slot, holder: p.id, kind: fresh.kind, agent, issued_at: nowIso, expires_at: iso(expires),
+      hard_deadline: iso(hard), points_locked: points, reserved_ids: reserved,
+      ...(exclusive ? { exclusive: true } : {}),
+      ...(picked ? { picked: true } : {}),
+    },
   });
   return leaseRow(ctx, id) as LeaseRow;
 }
@@ -587,7 +910,7 @@ export function issueLease(ctx: Ctx, p: PersonRow, t: TaskRow, agent: AgentDecla
 
 // ---- next task / claim -------------------------------------------------------------------------
 
-function capabilityOf(p: PersonRow, override: unknown): Capability {
+export function capabilityOf(p: PersonRow, override: unknown): Capability {
   const stored = parseJson<Capability>(p.capability, { tracks: [], tools: [] });
   const o = override as Partial<Capability> | undefined;
   return {
@@ -612,12 +935,25 @@ function preflight(ctx: Ctx, p: PersonRow, wantResearch: boolean): void {
   if (m === "paused") throw new ApiError("paused", "global-pause");
   if (m === "degraded-no-leases" && wantResearch) throw new ApiError("paused", "degraded-no-leases");
   if ((TIER_RANK[effectiveTier(ctx, p)] ?? 0) < 1 && !isConflicted(ctx, p)) throw new ApiError("not-eligible", "tier");
-  const att = attention(ctx, p.id, { advisory: false }); // only blocking items matter here
-  const blocking = att.blocking_obligations.filter((i) => i.blocks_leasing);
-  if (blocking.length) throw new ApiError("attention-required", blocking.map((b) => `${b.kind}:${b.object}`).join(","));
+  if (!isSchnitzel(p.id, ctx)) {
+    const att = attention(ctx, p.id, { advisory: false }); // only blocking items matter here
+    const blocking = att.blocking_obligations.filter((i) => i.blocks_leasing);
+    if (blocking.length) throw new ApiError("attention-required", blocking.map((b) => `${b.kind}:${b.object}`).join(","));
+  }
   const lim = limits(ctx, p);
-  const active = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'active'", p.id)?.n ?? 0;
+  const active = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'active'`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
   if (active >= lim.leases) throw new ApiError("limit-reached", "concurrent-leases");
+  const fresh = newAccountAllowance(ctx, p);
+  if (fresh && fresh.used >= fresh.total) {
+    throw new ApiError("limit-reached", `new-account-leases: a GitHub account under ${fresh.under_days} days old can take ${fresh.total} leases in all. The limit ends when one of your outputs is accepted (tier T2) or a maintainer extends it: file an eligibility exception request.`);
+  }
 }
 
 /**
@@ -625,6 +961,7 @@ function preflight(ctx: Ctx, p: PersonRow, wantResearch: boolean): void {
  * take no review task (`review-tasks-are-assigned-only`), so a cooldown has no bearing on them (issue 356).
  */
 function checkCooldown(ctx: Ctx, p: PersonRow): void {
+  if (isSchnitzel(p.id, ctx)) return;
   const now = ctx.now();
   if (p.cooldown_until && p.cooldown_until > iso(now)) {
     throw new ApiError("limit-reached", "cannot-assess-cooldown", Math.ceil((new Date(p.cooldown_until).getTime() - now.getTime()) / 1000));
@@ -636,8 +973,15 @@ export function reviewDebt(ctx: Ctx, p: PersonRow): number {
   const tier = effectiveTier(ctx, p);
   const rd = ctx.policy.dispatch.review_debt as { free_findings: number; reviews_per_finding: number; applies_to_tiers: string[] };
   if (!rd.applies_to_tiers.includes(tier) || isBadge(ctx, p.id)) return 0;
-  const findings = get<{ n: number }>(ctx.db, "SELECT COUNT(DISTINCT s.finding_id) AS n FROM submissions s JOIN leases l ON l.id = s.lease WHERE l.holder = ? AND s.finding_id IS NOT NULL", p.id)?.n ?? 0;
-  const reviews = get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'fulfilled' AND kind IN (${ctx.policy.leases.review_kinds.map(() => "?").join(",")})`, p.id, ...ctx.policy.leases.review_kinds)?.n ?? 0;
+  const { findings, reviews } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const fRows = yield* sql<{ n: number }>`SELECT COUNT(DISTINCT s.finding_id) AS n FROM submissions s JOIN leases l ON l.id = s.lease WHERE l.holder = ${p.id} AND s.finding_id IS NOT NULL`;
+      const rRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'fulfilled' AND kind IN ${sql.in(ctx.policy.leases.review_kinds)}`;
+      return { findings: fRows[0]?.n ?? 0, reviews: rRows[0]?.n ?? 0 };
+    }),
+  );
   return Math.max(0, (findings - rd.free_findings) * rd.reviews_per_finding - reviews);
 }
 
@@ -646,9 +990,16 @@ export function reviewDebt(ctx: Ctx, p: PersonRow): number {
  * open to the caller are fewer than the distinct active lease holders (+1 for the caller). Next-task and claim both
  * decide here, from the same slot count (issue 356).
  */
-function reviewDebtWithholds(ctx: Ctx, p: PersonRow, openReviewSlots: () => number): boolean {
+export function reviewDebtWithholds(ctx: Ctx, p: PersonRow, openReviewSlots: () => number): boolean {
   if (reviewDebt(ctx, p) <= 0) return false;
-  const activeCallers = (get<{ n: number }>(ctx.db, "SELECT COUNT(DISTINCT holder) AS n FROM leases WHERE state = 'active' AND holder != ?", p.id)?.n ?? 0) + 1;
+  const activeCallers = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(DISTINCT holder) AS n FROM leases WHERE state = 'active' AND holder != ${p.id}`;
+      return (rows[0]?.n ?? 0) + 1;
+    }),
+  );
   return openReviewSlots() >= activeCallers;
 }
 
@@ -678,17 +1029,32 @@ export const NO_REOFFER_DEFAULT = ["already-reported", "premise-doubtful", "out-
  * they released a lease with a reason in `dispatch.no_reoffer_release_reasons`. They found the work done, the premise
  * doubtful or the scope wrong; offering the same task again only costs another release. A claim by name still works.
  */
-function declinedTasks(ctx: Ctx, person: number): Set<string> {
+export function declinedTasks(ctx: Ctx, person: number): Set<string> {
   const v = ctx.policy.dispatch.no_reoffer_release_reasons;
   // A guardrail release (ADR 0043) always counts: the same model would stop on the same task again.
   const reasons = [...new Set([...(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : NO_REOFFER_DEFAULT), GUARDRAIL_REASON])];
-  return new Set(all<{ task: string }>(ctx.db, `SELECT DISTINCT task FROM leases WHERE holder = ? AND state = 'released' AND release_reason IN (${reasons.map(() => "?").join(",")})`, person, ...reasons).map((r) => r.task));
+  return new Set(
+    runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<{ task: string }>`SELECT DISTINCT task FROM leases WHERE holder = ${person} AND state = 'released' AND release_reason IN ${sql.in(reasons)}`;
+      }),
+    ).map((r) => r.task),
+  );
 }
 
-function preloadEligibility(ctx: Ctx, personId: number): EligibilityPreload {
+export function preloadEligibility(ctx: Ctx, personId: number): EligibilityPreload {
   const holderActiveOrFulfilled = new Set<string>();
   const holderAny = new Set<string>();
-  for (const r of all<{ task: string; state: string }>(ctx.db, "SELECT task, state FROM leases WHERE holder = ?", personId)) {
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ task: string; state: string }>`SELECT task, state FROM leases WHERE holder = ${personId}`;
+    }),
+  );
+  for (const r of rows) {
     holderAny.add(r.task);
     if (r.state === "active" || r.state === "fulfilled") holderActiveOrFulfilled.add(r.task);
   }
@@ -707,19 +1073,38 @@ export const DISPATCH_SQL_ACTIVE = "SELECT * FROM tasks INDEXED BY tasks_active_
 function dispatchableTasks(ctx: Ctx): TaskRow[] {
   const ps = pausedScopes(ctx);
   if (ps.global) return [];
-  return all<TaskRow>(ctx.db, taskWindow(ctx).enabled ? DISPATCH_SQL_ACTIVE : DISPATCH_SQL_ALL, iso(ctx.now()), UNSOLICITED)
-    .filter((t) => !ps.kinds.has(t.kind) && !ps.tasks.has(t.id));
+  const nowIso = iso(ctx.now());
+  const windowOn = taskWindow(ctx).enabled;
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return windowOn
+        ? yield* sql<TaskRow>`SELECT * FROM tasks INDEXED BY tasks_active_available WHERE base_state = 'open' AND backlog = 0 AND available_at <= ${nowIso} AND id != ${UNSOLICITED}`
+        : yield* sql<TaskRow>`SELECT * FROM tasks WHERE base_state = 'open' AND available_at <= ${nowIso} AND id != ${UNSOLICITED}`;
+    }),
+  );
+  return rows.filter((t) => !ps.kinds.has(t.kind) && !ps.tasks.has(t.id));
 }
 
 const ZERO_COUNTS: SlotCounts = { active: 0, fulfilled: 0 };
 
-/** Free slots on the review tasks `p` is eligible for: the same set next-task ranks (`rankCandidates`). */
-function openReviewSlotsFor(ctx: Ctx, p: PersonRow, cap: Capability, prob: boolean): number {
+/** Whether a synthetic `finding-review` task carries `deprioritized_review_priority` (Class 6, excluded from review-debt coercion). */
+function isDeprioritizedReviewTask(ctx: Ctx, t: Pick<TaskRow, "kind" | "priority">): boolean {
+  const deprioFloor = typeof ctx.policy.dispatch.deprioritized_review_priority === "number"
+    ? ctx.policy.dispatch.deprioritized_review_priority
+    : -1;
+  if (t.kind !== "finding-review" || deprioFloor < 0) return false;
+  return deprioFloor > 0 ? t.priority > 0 && t.priority <= deprioFloor : t.priority === 0;
+}
+
+/** Free slots on the non-deprioritized review tasks `p` is eligible for: the same set next-task counts for review debt. */
+export function openReviewSlotsFor(ctx: Ctx, p: PersonRow, cap: Capability, prob: boolean): number {
   const countsMap = allSlotCounts(ctx);
   const preload = preloadEligibility(ctx, p.id);
   let n = 0;
   for (const t of dispatchableTasks(ctx)) {
-    if (!isReviewKind(ctx, t.kind)) continue;
+    if (!isReviewKind(ctx, t.kind) || isDeprioritizedReviewTask(ctx, t)) continue;
     const counts = countsMap.get(t.id) ?? ZERO_COUNTS;
     if (t.slots !== UNBOUNDED && counts.active + counts.fulfilled >= t.slots) continue;
     if (eligibleFor(ctx, p, t, cap, { probation: prob, conflicted: false, preload }).ok) n += freeSlots(ctx, t).length;
@@ -737,6 +1122,7 @@ interface Candidate {
    *  non-review tasks prefer fewer fulfilled slots so untouched questions are offered first. */
   done: number;
   review: boolean;
+  deprioritizedReview: boolean;
   directed: boolean;
 }
 
@@ -744,7 +1130,23 @@ interface Candidate {
 function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[], guardrailHeld: Set<string> | null = null): { eligible: Candidate[]; reasons: Map<string, number> } {
   const degraded = mode(ctx) === "degraded-no-leases";
   const prob = probation(ctx, p).on;
-  const newcomer = (get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'fulfilled'", p.id)?.n ?? 0) === 0;
+  const { newcomerCount, activeOrFulfilledAgents, lastReviewRows } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const nRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'fulfilled'`;
+      const aRows = yield* sql<{ task: string; agent: string }>`SELECT task, agent FROM leases WHERE state IN ('active','fulfilled')`;
+      const rRows = yield* sql<{ task: string; last_at: string | null }>`SELECT task, MAX(COALESCE(ended_at, issued_at)) AS last_at
+        FROM leases WHERE kind IN ('object-review', 'statement-check') GROUP BY task`;
+      return { newcomerCount: nRows[0]?.n ?? 0, activeOrFulfilledAgents: aRows, lastReviewRows: rRows };
+    }),
+  );
+  const lastReviewAt = new Map<string, string>();
+  for (const r of lastReviewRows) if (r.last_at) lastReviewAt.set(r.task, r.last_at);
+  const nowMs = ctx.now().getTime();
+  const rawStarvationHours = Number((ctx.policy.dispatch as { review_starvation_hours?: unknown }).review_starvation_hours);
+  const starvationMs = Number.isFinite(rawStarvationHours) && rawStarvationHours > 0 ? rawStarvationHours * 60 * 60_000 : null;
+  const newcomer = newcomerCount === 0;
   const newcomerTrack = String(ctx.policy.dispatch.newcomer_first_track ?? "general");
   const reasons = new Map<string, number>();
   const declined = declinedTasks(ctx, p.id);
@@ -753,12 +1155,12 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
   const { answered, pending } = answeredOrPendingTaskIds(ctx);
   const strictKinds = singleAnswerKinds(ctx);
   const strictSet = new Set(strictKinds);
-  const strict = strictKinds.length ? withheldSets(ctx, { answered, pending }) : null;
+  const strict = withheldSets(ctx, { answered, pending });
   const launchOpen = ctx.policy.tiers.launch_open_tiers === true;
   const directedMin = typeof ctx.policy.dispatch.directed_priority_min === "number" ? ctx.policy.dispatch.directed_priority_min : null;
   const directedKinds = Array.isArray(ctx.policy.dispatch.directed_kinds) ? ctx.policy.dispatch.directed_kinds : null;
   const agentsByTask = new Map<string, AgentDeclaration[]>();
-  for (const r of all<{ task: string; agent: string }>(ctx.db, "SELECT task, agent FROM leases WHERE state IN ('active','fulfilled')")) {
+  for (const r of activeOrFulfilledAgents) {
     let arr = agentsByTask.get(r.task);
     if (!arr) { arr = []; agentsByTask.set(r.task, arr); }
     arr.push(parseJson<AgentDeclaration>(r.agent, { model: "" } as AgentDeclaration));
@@ -780,17 +1182,26 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
     }
     const counts = countsMap.get(t.id) ?? ZERO_COUNTS;
     if (t.slots !== UNBOUNDED && counts.active + counts.fulfilled >= t.slots) continue;
-    // Strict issue rule (dispatch-5): a question that is answered, has an answer in review or is being worked on is
-    // not a candidate for anyone. Read from sets built once for the whole loop.
-    const why: Withheld | null = !strict || !strictSet.has(t.kind) ? null
-      : strict.answered.has(t.id) ? "answered" : strict.inReview.has(t.id) ? "answer-in-review" : strict.held.has(t.id) ? "in-progress" : null;
+    // Strict issue rule (dispatch-5) + active 3-minute reservations: a task with a live reservation is never offered by next-task.
+    const why: Withheld | null = strict.reserved.has(t.id)
+      ? "in-progress"
+      : !strictSet.has(t.kind) || isMisalignmentTask(t)
+        ? null
+        : strict.answered.has(t.id)
+          ? "answered"
+          : strict.inReview.has(t.id)
+            ? "answer-in-review"
+            : strict.held.has(t.id)
+              ? "in-progress"
+              : null;
     if (why) {
       reasons.set(why, (reasons.get(why) ?? 0) + 1);
       continue;
     }
-    if (dupIndex && strictSet.has(t.kind) && !isSourcing(t)) {
-      const dup = dupIndex.answeredByKind.get(t.kind)?.match(t.title, t.id)
-        ?? dupIndex.liveByKind.get(t.kind)?.match(t.title, t.id);
+    if (dupIndex && strictSet.has(t.kind) && !isSourcing(t) && !isMisalignmentTask(t)) {
+      const texts = taskDuplicateTexts(ctx, t);
+      const dup = dupIndex.answeredByKind.get(t.kind)?.matchAny(texts, t.id)
+        ?? dupIndex.liveByKind.get(t.kind)?.matchAny(texts, t.id);
       if (dup) {
         const key = dup.meta === "answered" ? "duplicate-answered" : "duplicate-in-progress";
         reasons.set(key, (reasons.get(key) ?? 0) + 1);
@@ -802,19 +1213,42 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
       reasons.set(e.reason as string, (reasons.get(e.reason as string) ?? 0) + 1);
       continue;
     }
-    const highReview = review && t.kind === "finding-review" && (SEV_RANK[t.subject_severity ?? ""] ?? 0) >= 3;
-    const findingReview = review && t.kind === "finding-review" && !highReview;
+    const isDeprioritizedReview = review && isDeprioritizedReviewTask(ctx, t);
+    const highReview = review && !isDeprioritizedReview && t.kind === "finding-review" && (SEV_RANK[t.subject_severity ?? ""] ?? 0) >= 3;
+    const findingReview = review && !isDeprioritizedReview && t.kind === "finding-review" && !highReview;
+    const availMs = Date.parse(t.available_at);
+    const leaseAt = lastReviewAt.get(t.id);
+    const leaseMs = leaseAt ? Date.parse(leaseAt) : Number.NaN;
+    const lastActivityMs = Number.isFinite(leaseMs) && Number.isFinite(availMs)
+      ? Math.max(availMs, leaseMs)
+      : Number.isFinite(leaseMs)
+        ? leaseMs
+        : Number.isFinite(availMs)
+          ? availMs
+          : 0;
+    const starvedOtherReview =
+      review &&
+      !isDeprioritizedReview &&
+      t.kind !== "finding-review" &&
+      counts.active === 0 &&
+      starvationMs !== null &&
+      nowMs - lastActivityMs >= starvationMs;
     const directed = launchOpen && directedMin !== null && t.priority >= directedMin && (!directedKinds || directedKinds.includes(t.kind)) && !answered.has(t.id) && !pending.has(t.id);
-    // Classes: 0 high/critical finding review, 1 other finding review (priority 60), 2 directed question (>= 50),
-    // 3 other review, 4 newcomer track, 5 the rest (incl. bulk lead-research capped < 50).
-    const cls = highReview ? 0 : findingReview ? 1 : directed ? 2 : review ? 3 : newcomer && t.skill_track === newcomerTrack ? 4 : 5;
+    // Classes: 0 high/critical finding review, 1 other finding review (priority 60),
+    // 2 starved other review (statement-check/object-review idle with 0 active holders >= review_starvation_hours),
+    // 3 directed question (>= 50), 4 other review, 5 newcomer track, 6 the rest (incl. bulk lead-research capped < 50),
+    // 7 deprioritized finding review.
+    const cls = isDeprioritizedReview ? 7 : highReview ? 0 : findingReview ? 1 : starvedOtherReview ? 2 : directed ? 3 : review ? 4 : newcomer && t.skill_track === newcomerTrack ? 5 : 6;
     const onTask = agentsByTask.get(t.id) ?? [];
     const load = review ? counts.active : counts.active + counts.fulfilled;
-    eligible.push({ t, cls, ratio: t.slots ? load / t.slots : 0, priority: t.priority, sameFamily: familyClash(fams, onTask), done: t.slots ? counts.fulfilled / t.slots : 0, review, directed });
+    eligible.push({
+      t, cls, ratio: t.slots ? load / t.slots : 0, priority: t.priority, sameFamily: familyClash(fams, onTask),
+      done: t.slots ? counts.fulfilled / t.slots : 0, review, deprioritizedReview: isDeprioritizedReview, directed,
+    });
   }
-  // Review debt (REQ-546): finding-producing kinds blocked until debt is paid, unless waived. The eligible review
-  // candidates are exactly the set `openReviewSlotsFor` counts for a claim. Directed questions are never withheld.
-  if (reviewDebtWithholds(ctx, p, () => eligible.filter((c) => c.review).reduce((s, c) => s + freeSlots(ctx, c.t).length, 0))) {
+  // Review debt (REQ-546): finding-producing kinds blocked until debt is paid, unless waived. The eligible non-deprioritized
+  // review candidates are exactly the set `openReviewSlotsFor` counts for a claim. Directed questions are never withheld.
+  if (reviewDebtWithholds(ctx, p, () => eligible.filter((c) => c.review && !c.deprioritizedReview).reduce((s, c) => s + freeSlots(ctx, c.t).length, 0))) {
     const before = eligible.length;
     eligible = eligible.filter((c) => !isFindingKind(ctx, c.t.kind) || c.directed);
     if (before !== eligible.length) reasons.set("review-debt", before - eligible.length);
@@ -880,34 +1314,223 @@ export function nextTask(ctx: Ctx, person: number, body: Record<string, unknown>
   throw new ApiError("no-work");
 }
 
-export function claimTask(ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string): Record<string, unknown> {
-  const agent = parseAgent(body.agent);
-  // protocol.txt 5.3 names the field "task_id"; "task" is the original name. Both are accepted.
+interface ReservationRow {
+  id: string;
+  task: string;
+  holder: number;
+  agent: string | null;
+  profile: string | null;
+  state: "pending" | "confirmed" | "cancelled" | "expired";
+  lease_id: string | null;
+  created_at: string;
+  expires_at: string;
+  ended_at: string | null;
+}
+
+export function allowBacklogClaim(ctx: Ctx): boolean {
+  return (ctx.policy.dispatch as { allow_backlog_claim?: unknown }).allow_backlog_claim === true;
+}
+
+function reservationTtlSeconds(ctx: Ctx): number {
+  const raw = Number((ctx.policy.leases as { reservations?: { ttl_seconds?: unknown } }).reservations?.ttl_seconds ?? 180);
+  return Number.isFinite(raw) && raw >= 15 && raw <= 900 ? Math.floor(raw) : 180;
+}
+
+function evictExpiredReservations(ctx: Ctx, nowIso: string): void {
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE lease_reservations SET state = 'expired', ended_at = expires_at
+        WHERE state = 'pending' AND expires_at <= ${nowIso}`;
+    }),
+  );
+}
+
+function checkSelfPickQuotasAndCooldowns(
+  ctx: Ctx,
+  p: PersonRow,
+  fresh: TaskRow,
+  now: Date,
+  opts: { isReservation?: boolean; replacingOtherReservation?: boolean } = {},
+): void {
+  const nowIso = iso(now);
+  const embargo = questionPickEmbargo(ctx, fresh, now);
+  if (embargo) {
+    throw new ApiError(
+      "not-eligible",
+      `question-queue-window: newly asked questions are reserved for random POST /api/v1/leases/next assignment until ${embargo.unlockAt}`,
+      embargo.retryAfterSeconds,
+    );
+  }
+  if (!isCountedSelfPickTask(fresh)) return;
+
+  const lim = limits(ctx, p);
+  const { activePicked, otherPendingReservations } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const pickedRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'active' AND picked = 1`;
+      const resRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM lease_reservations WHERE holder = ${p.id} AND state = 'pending' AND expires_at > ${nowIso} AND task != ${fresh.id}`;
+      return {
+        activePicked: pickedRows[0]?.n ?? 0,
+        otherPendingReservations: opts.replacingOtherReservation ? 0 : (resRows[0]?.n ?? 0),
+      };
+    }),
+  );
+  if (activePicked + otherPendingReservations >= lim.max_picked_leases) {
+    throw new ApiError(
+      "limit-reached",
+      lim.max_picked_leases === 0
+        ? `picked-leases: self-picking is unavailable under your current ${lim.leases}-lease allowance; use POST /api/v1/leases/next`
+        : `picked-leases: at most ${lim.max_picked_leases} concurrent self-picked leases (half of your ${lim.leases}-lease allowance); use POST /api/v1/leases/next for remaining slots`,
+    );
+  }
+
+  const cooldownHours = Number((ctx.policy.leases as { pick_cooldown_hours_same_task?: unknown }).pick_cooldown_hours_same_task ?? 0);
+  if (cooldownHours > 0 && !isSchnitzel(p.id, ctx)) {
+    const since = iso(addMs(now, -cooldownHours * HOUR));
+    const recentAbandon = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const lRows = yield* sql<{ x: number }>`SELECT 1 AS x FROM leases
+          WHERE holder = ${p.id} AND task = ${fresh.id}
+            AND ((state = 'expired' AND ended_at >= ${since})
+                 OR (state = 'released' AND COALESCE(release_reason, '') NOT IN ('submitted', ${GUARDRAIL_REASON}) AND ended_at >= ${since}))
+          LIMIT 1`;
+        if (lRows.length > 0) return true;
+        const rRows = yield* sql<{ x: number }>`SELECT 1 AS x FROM lease_reservations
+          WHERE holder = ${p.id} AND task = ${fresh.id} AND state = 'expired' AND ended_at >= ${since} LIMIT 1`;
+        return rRows.length > 0;
+      }),
+    );
+    if (recentAbandon) {
+      throw new ApiError(
+        "limit-reached",
+        `same-task-pick-cooldown: cannot re-pick ${fresh.id} within ${cooldownHours}h of an expired reservation or unsubmitted lease`,
+      );
+    }
+  }
+  void opts.isReservation;
+}
+
+function checkOtherReservation(ctx: Ctx, taskId: string, callerPerson: number, now: Date): void {
+  const nowIso = iso(now);
+  const other = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ holder: number; expires_at: string }>`SELECT holder, expires_at FROM lease_reservations
+        WHERE task = ${taskId} AND state = 'pending' AND expires_at > ${nowIso} AND holder != ${callerPerson} LIMIT 1`;
+      return rows[0];
+    }),
+  );
+  if (other) {
+    const retryAfter = Math.max(1, Math.ceil((Date.parse(other.expires_at) - now.getTime()) / 1000));
+    throw new ApiError("slot-taken", "reserved-pending-confirmation: another contributor holds a temporary 3-minute reservation on this task", retryAfter);
+  }
+}
+
+function promoteBacklogOnClaimIfNeeded(ctx: Ctx, fresh: TaskRow, claimerId: number, nowIso: string, requestId: string): void {
+  if (!isBacklogged(ctx, fresh)) return;
+  if (!allowBacklogClaim(ctx)) throw new ApiError("task-not-open", BACKLOG_REFUSAL);
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE tasks SET backlog = 0 WHERE id = ${fresh.id} AND backlog = 1`;
+    }),
+  );
+  appendAudit(ctx.db, {
+    at: nowIso,
+    actor: "system:window",
+    op: WINDOW_PROMOTE,
+    object: WINDOW_OBJECT,
+    new_state: "1",
+    request_id: requestId,
+    reason: "claim-by-id",
+    data: { tasks: [fresh.id], claimed_by: claimerId },
+  });
+}
+
+export function reserveTask(ctx: Ctx, person: number, body: Record<string, unknown>, _requestId: string): Record<string, unknown> {
   const taskId = body.task ?? body.task_id;
-  if (typeof taskId !== "string") throw new ApiError("invalid-input", "task");
+  if (typeof taskId !== "string" || !taskId) throw new ApiError("invalid-input", "task");
+  const agent = body.agent !== undefined ? parseAgent(body.agent) : null;
+  const replaceExisting = body.replace_existing !== false;
   const t = taskRow(ctx, taskId);
   if (!t) throw new ApiError("invalid-input", `not-found: ${taskId}`, undefined, 404);
   if (isReviewKind(ctx, t.kind)) throw new ApiError("not-eligible", "review-tasks-are-assigned-only");
-  const p = requirePerson(ctx, person);
-  preflight(ctx, p, true);
-  if (isPaused(ctx, t.kind, t.id) || t.base_state === "paused") throw new ApiError("paused", "task-paused");
-  // Active task window (ADR 0041): a task waiting in the backlog is not open to a claim by name either.
-  if (isBacklogged(ctx, t)) throw new ApiError("task-not-open", BACKLOG_REFUSAL);
-  const conflicted = isConflicted(ctx, p);
-  const cap = capabilityOf(p, body.profile);
-  const prob = probation(ctx, p).on;
-  const e = eligibleFor(ctx, p, t, cap, { probation: prob, conflicted });
-  if (!e.ok) throw new ApiError("not-eligible", e.reason);
-  const lease = tx(ctx.db, () => {
-    const fresh = taskRow(ctx, t.id) as TaskRow;
+
+  try {
+    return tx(ctx.db, () => {
     const now = ctx.now();
-    if (isBacklogged(ctx, fresh)) throw new ApiError("task-not-open", BACKLOG_REFUSAL);
-    // Strict issue rule (dispatch-5): refused with its own reason (answered, answer-in-review, in-progress) before
-    // review debt is looked at. Running in the same BEGIN IMMEDIATE transaction as insertLease avoids checking twice.
-    const why = fresh.base_state === "open" ? withheld(ctx, fresh) : null;
+    const nowIso = iso(now);
+    evictExpiredReservations(ctx, nowIso);
+    const p = requirePerson(ctx, person);
+    preflight(ctx, p, true);
+    const fresh = taskRow(ctx, t.id) as TaskRow;
+    if (isPaused(ctx, fresh.kind, fresh.id) || fresh.base_state === "paused") throw new ApiError("paused", "task-paused");
+    if (isBacklogged(ctx, fresh) && !allowBacklogClaim(ctx)) throw new ApiError("task-not-open", BACKLOG_REFUSAL);
+
+    const existingSame = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<ReservationRow>`SELECT * FROM lease_reservations
+          WHERE holder = ${p.id} AND task = ${fresh.id} AND state = 'pending' AND expires_at > ${nowIso} LIMIT 1`;
+        return rows[0];
+      }),
+    );
+    if (existingSame) {
+      const rem = Math.max(1, Math.ceil((Date.parse(existingSame.expires_at) - now.getTime()) / 1000));
+      return {
+        status: "reserved" as const,
+        reservation_id: existingSame.id,
+        task_id: fresh.id,
+        holder: p.id,
+        holder_login: p.login,
+        created_at: existingSame.created_at,
+        expires_at: existingSame.expires_at,
+        ttl_seconds: rem,
+        will_promote_from_backlog: isBacklogged(ctx, fresh),
+        claim_command: `Get ${ctx.config.siteOrigin}/protocol.txt and claim ${fresh.id} for me (confirm the active lease with the Task API before starting any investigation).`,
+      };
+    }
+
+    if (!replaceExisting) {
+      const otherMine = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ id: string; task: string }>`SELECT id, task FROM lease_reservations
+            WHERE holder = ${p.id} AND state = 'pending' AND expires_at > ${nowIso} LIMIT 1`;
+          return rows[0];
+        }),
+      );
+      if (otherMine) {
+        throw new ApiError("limit-reached", `active-reservation-limit: you already hold a pending reservation (${otherMine.id} on ${otherMine.task})`);
+      }
+    }
+
+    const conflicted = isConflicted(ctx, p);
+    const cap = capabilityOf(p, body.profile);
+    const prob = probation(ctx, p).on;
+    // Allow browser-initiated reservations (where agent/profile override hasn't been sent yet) to reserve a tool/track
+    // task so the terminal agent can pass its capability profile at confirm/claim time; validate all other rules strictly.
+    const e = eligibleFor(ctx, p, fresh, cap, { probation: prob, conflicted });
+    if (!e.ok && !(body.profile === undefined && body.agent === undefined && (e.reason === "track" || e.reason === "tools"))) {
+      throw new ApiError("not-eligible", e.reason);
+    }
+
+    checkSelfPickQuotasAndCooldowns(ctx, p, fresh, now, { isReservation: true, replacingOtherReservation: replaceExisting });
+    checkOtherReservation(ctx, fresh.id, p.id, now);
+    const why = fresh.base_state === "open" ? withheld(ctx, fresh, { excludeReservationHolder: p.id, nowIso }) : null;
     if (why) throw withheldError(why);
-    // ADR 0043: a task on hold after guardrail releases is not issued to the models the hold covers, by name either.
-    if (heldFromAgent(ctx, agent) && isGuardrailHeld(ctx, fresh.id)) throw new ApiError("not-eligible", "guardrail-held: another model stopped on this task; it waits for a model the hold does not cover (GET /api/v1/guardrails)");
+    if (agent && heldFromAgent(ctx, agent) && isGuardrailHeld(ctx, fresh.id)) {
+      throw new ApiError("not-eligible", guardrailHeldRefusal(fresh));
+    }
     if (fresh.base_state === "open") {
       const dup = duplicateWithheld(ctx, fresh);
       if (dup) throw duplicateError(dup);
@@ -917,24 +1540,301 @@ export function claimTask(ctx: Ctx, person: number, body: Record<string, unknown
     }
     const st = liveState(ctx, fresh);
     if (st === "full") throw new ApiError("slot-taken");
-    if (st !== "open" || fresh.available_at > iso(now)) throw new ApiError("task-not-open", st);
-    return insertLease(ctx, p, fresh, agent, requestId, now);
+    if (st !== "open" || fresh.available_at > nowIso) throw new ApiError("task-not-open", st);
+    if (chooseSlot(ctx, fresh, isBadge(ctx, p.id)) === null) throw new ApiError("slot-taken");
+
+    if (replaceExisting) {
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE lease_reservations SET state = 'cancelled', ended_at = ${nowIso}
+            WHERE holder = ${p.id} AND state = 'pending' AND task != ${fresh.id}`;
+        }),
+      );
+    }
+
+    const ttlSec = reservationTtlSeconds(ctx);
+    const expiresIso = iso(addMs(now, ttlSec * 1000));
+    const reservationId = `RSV-${randomToken(12)}`;
+    const agentJson = agent ? JSON.stringify(agent) : null;
+    const profileJson = body.profile && typeof body.profile === "object" ? JSON.stringify(body.profile) : null;
+    const inserted = runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO lease_reservations (id, task, holder, agent, profile, state, created_at, expires_at)
+          VALUES (${reservationId}, ${fresh.id}, ${p.id}, ${agentJson}, ${profileJson}, 'pending', ${nowIso}, ${expiresIso})`;
+        return true;
+      }).pipe(
+        Effect.catchIf(
+          (err): err is SqlError.SqlError =>
+            SqlError.isSqlError(err) &&
+            (err.reason._tag === "UniqueViolation" || String(err.reason.cause).includes("UNIQUE")),
+          () => Effect.succeed(false),
+        ),
+      ),
+    );
+    if (!inserted) throw new ApiError("slot-taken", "reserved-pending-confirmation");
+
+    return {
+      status: "reserved" as const,
+      reservation_id: reservationId,
+      task_id: fresh.id,
+      holder: p.id,
+      holder_login: p.login,
+      created_at: nowIso,
+      expires_at: expiresIso,
+      ttl_seconds: ttlSec,
+      will_promote_from_backlog: isBacklogged(ctx, fresh),
+      claim_command: `Get ${ctx.config.siteOrigin}/protocol.txt and claim ${fresh.id} for me (confirm the active lease with the Task API before starting any investigation).`,
+    };
+    });
+  } catch (err) {
+    if (err instanceof ApiError && (err.category === "slot-taken" || err.category === "task-not-open")) {
+      err.withAlternatives(
+        suggestAlternatives(ctx, t.id, {
+          personId: person,
+          profile: body.profile,
+          model: agent?.model ?? null,
+          viewerSeed: `u${person}:${t.id}`,
+          limit: 4,
+        }),
+      );
+    }
+    throw err;
+  }
+}
+
+export function confirmReservation(ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string): Record<string, unknown> {
+  const resId = body.reservation_id ?? body.hold_id;
+  if (typeof resId !== "string" || !resId) throw new ApiError("invalid-input", "reservation_id");
+  const lease = tx(ctx.db, () => {
+    const now = ctx.now();
+    const nowIso = iso(now);
+    const p = requirePerson(ctx, person);
+    const res = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<ReservationRow>`SELECT * FROM lease_reservations WHERE id = ${resId} AND holder = ${p.id} LIMIT 1`;
+        return rows[0];
+      }),
+    );
+    if (!res) throw new ApiError("invalid-input", `not-found: ${resId}`, undefined, 404);
+    if (res.state === "confirmed" && res.lease_id) {
+      const existing = leaseRow(ctx, res.lease_id);
+      if (existing) return existing;
+    }
+    if (res.state === "cancelled") throw new ApiError("task-not-open", "reservation-cancelled");
+    if (res.state === "expired" || res.expires_at <= nowIso) {
+      evictExpiredReservations(ctx, nowIso);
+      throw new ApiError("task-not-open", "reservation-expired");
+    }
+    evictExpiredReservations(ctx, nowIso);
+
+    const agent = parseAgent(body.agent ?? (res.agent ? parseJson(res.agent, undefined) : undefined));
+    const profileRaw = body.profile ?? (res.profile ? parseJson(res.profile, undefined) : undefined);
+    const fresh = taskRow(ctx, res.task);
+    if (!fresh) throw new ApiError("invalid-input", `not-found: ${res.task}`, undefined, 404);
+    if (isReviewKind(ctx, fresh.kind)) throw new ApiError("not-eligible", "review-tasks-are-assigned-only");
+    preflight(ctx, p, true);
+    if (isPaused(ctx, fresh.kind, fresh.id) || fresh.base_state === "paused") throw new ApiError("paused", "task-paused");
+    if (isBacklogged(ctx, fresh) && !allowBacklogClaim(ctx)) throw new ApiError("task-not-open", BACKLOG_REFUSAL);
+
+    const conflicted = isConflicted(ctx, p);
+    const cap = capabilityOf(p, profileRaw);
+    const prob = probation(ctx, p).on;
+    const e = eligibleFor(ctx, p, fresh, cap, { probation: prob, conflicted });
+    if (!e.ok) throw new ApiError("not-eligible", e.reason);
+
+    checkSelfPickQuotasAndCooldowns(ctx, p, fresh, now);
+    checkOtherReservation(ctx, fresh.id, p.id, now);
+    const why = fresh.base_state === "open" ? withheld(ctx, fresh, { excludeReservationHolder: p.id, nowIso }) : null;
+    if (why) throw withheldError(why);
+    if (heldFromAgent(ctx, agent) && isGuardrailHeld(ctx, fresh.id)) {
+      throw new ApiError("not-eligible", guardrailHeldRefusal(fresh));
+    }
+    if (fresh.base_state === "open") {
+      const dup = duplicateWithheld(ctx, fresh);
+      if (dup) throw duplicateError(dup);
+    }
+    if (isFindingKind(ctx, fresh.kind) && !isDirected(ctx, fresh) && reviewDebtWithholds(ctx, p, () => openReviewSlotsFor(ctx, p, cap, prob))) {
+      throw new ApiError("not-eligible", "review-debt");
+    }
+    const st = liveState(ctx, fresh);
+    if (st === "full") throw new ApiError("slot-taken");
+    if (st !== "open" || fresh.available_at > nowIso) throw new ApiError("task-not-open", st);
+
+    promoteBacklogOnClaimIfNeeded(ctx, fresh, p.id, nowIso, requestId);
+    const created = insertLease(ctx, p, fresh, agent, requestId, now, { picked: true });
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE lease_reservations SET state = 'confirmed', lease_id = ${created.id}, ended_at = ${nowIso} WHERE id = ${res.id}`;
+      }),
+    );
+    return created;
   });
+  return workPacket(ctx, lease);
+}
+
+export function cancelReservation(ctx: Ctx, person: number, reservationId: string): { reservation_id: string; state: "cancelled" } {
+  return tx(ctx.db, () => {
+    const nowIso = iso(ctx.now());
+    const res = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<ReservationRow>`SELECT * FROM lease_reservations WHERE id = ${reservationId} AND holder = ${person} LIMIT 1`;
+        return rows[0];
+      }),
+    );
+    if (!res) throw new ApiError("invalid-input", `not-found: ${reservationId}`, undefined, 404);
+    if (res.state === "confirmed") throw new ApiError("invalid-input", "reservation-already-confirmed", undefined, 409);
+    if (res.state === "pending") {
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE lease_reservations SET state = 'cancelled', ended_at = ${nowIso} WHERE id = ${reservationId}`;
+        }),
+      );
+    }
+    return { reservation_id: reservationId, state: "cancelled" as const };
+  });
+}
+
+export function claimTask(ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string): Record<string, unknown> {
+  const agent = parseAgent(body.agent);
+  // protocol.txt 5.3 names the field "task_id"; "task" is the original name. Both are accepted.
+  const taskId = body.task ?? body.task_id;
+  if (typeof taskId !== "string") throw new ApiError("invalid-input", "task");
+  const t = taskRow(ctx, taskId);
+  if (!t) throw new ApiError("invalid-input", `not-found: ${taskId}`, undefined, 404);
+  if (isReviewKind(ctx, t.kind)) throw new ApiError("not-eligible", "review-tasks-are-assigned-only");
+  let lease: LeaseRow;
+  try {
+    lease = tx(ctx.db, () => {
+    const now = ctx.now();
+    const nowIso = iso(now);
+    evictExpiredReservations(ctx, nowIso);
+    const p = requirePerson(ctx, person);
+    preflight(ctx, p, true);
+    const fresh = taskRow(ctx, t.id) as TaskRow;
+    if (isPaused(ctx, fresh.kind, fresh.id) || fresh.base_state === "paused") throw new ApiError("paused", "task-paused");
+    if (isBacklogged(ctx, fresh) && !allowBacklogClaim(ctx)) throw new ApiError("task-not-open", BACKLOG_REFUSAL);
+    const conflicted = isConflicted(ctx, p);
+    const cap = capabilityOf(p, body.profile);
+    const prob = probation(ctx, p).on;
+    const e = eligibleFor(ctx, p, fresh, cap, { probation: prob, conflicted });
+    if (!e.ok) throw new ApiError("not-eligible", e.reason);
+    checkSelfPickQuotasAndCooldowns(ctx, p, fresh, now);
+    checkOtherReservation(ctx, fresh.id, p.id, now);
+    // Strict issue rule (dispatch-5): refused with its own reason (answered, answer-in-review, in-progress) before
+    // review debt is looked at. Running in the same BEGIN IMMEDIATE transaction as insertLease avoids checking twice.
+    const why = fresh.base_state === "open" ? withheld(ctx, fresh, { excludeReservationHolder: p.id, nowIso }) : null;
+    if (why) throw withheldError(why);
+    // ADR 0043: a task on hold after guardrail releases is not issued to the models the hold covers, by name either.
+    if (heldFromAgent(ctx, agent) && isGuardrailHeld(ctx, fresh.id)) throw new ApiError("not-eligible", guardrailHeldRefusal(fresh));
+    if (fresh.base_state === "open") {
+      const dup = duplicateWithheld(ctx, fresh);
+      if (dup) throw duplicateError(dup);
+    }
+    if (isFindingKind(ctx, fresh.kind) && !isDirected(ctx, fresh) && reviewDebtWithholds(ctx, p, () => openReviewSlotsFor(ctx, p, cap, prob))) {
+      throw new ApiError("not-eligible", "review-debt");
+    }
+    const st = liveState(ctx, fresh);
+    if (st === "full") throw new ApiError("slot-taken");
+    if (st !== "open" || fresh.available_at > nowIso) throw new ApiError("task-not-open", st);
+
+    promoteBacklogOnClaimIfNeeded(ctx, fresh, p.id, nowIso, requestId);
+    const created = insertLease(ctx, p, fresh, agent, requestId, now, { picked: true });
+    // Automatically transition any pending browser/CLI reservation owned by this person on this task to confirmed.
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE lease_reservations SET state = 'confirmed', lease_id = ${created.id}, ended_at = ${nowIso}
+          WHERE holder = ${p.id} AND task = ${fresh.id} AND state = 'pending'`;
+      }),
+    );
+      return created;
+    });
+  } catch (err) {
+    if (
+      body.include_alternatives === true &&
+      err instanceof ApiError &&
+      (err.category === "slot-taken" || err.category === "task-not-open")
+    ) {
+      err.withAlternatives(
+        suggestAlternatives(ctx, t.id, {
+          personId: person,
+          profile: body.profile,
+          model: agent.model,
+          viewerSeed: `u${person}:${t.id}`,
+          limit: 4,
+        }),
+      );
+    }
+    throw err;
+  }
   return workPacket(ctx, lease);
 }
 
 // ---- work packet (REQ-572: every user-written string enveloped with one per-response boundary) --------------
 
-function readCapped(root: string, rel: string, cap = 64 * 1024): string {
-  const abs = join(root, rel);
-  if (!existsSync(abs) || statSync(abs).size > cap) return "";
-  return readFileSync(abs, "utf8");
+const EVIDENCE_PACKET_CAP = 64 * 1024;
+
+function readEvidenceCapped(root: string, rel: string, cap = EVIDENCE_PACKET_CAP): {
+  text: string;
+  size_bytes: number;
+  omitted?: "missing" | "exceeds-packet-cap";
+  cap_bytes?: number;
+} {
+  try {
+    const realRoot = realpathSync(root);
+    const abs = resolve(realRoot, rel);
+    if (!abs.startsWith(realRoot + "/") || !existsSync(abs)) return { text: "", size_bytes: 0, omitted: "missing" };
+    const st = lstatSync(abs);
+    if (!st.isFile()) return { text: "", size_bytes: 0, omitted: "missing" };
+    if (st.size > cap) return { text: "", size_bytes: st.size, omitted: "exceeds-packet-cap", cap_bytes: cap };
+    const fd = openSync(abs, "r");
+    try {
+      const buf = Buffer.alloc(st.size);
+      const n = readSync(fd, buf, 0, st.size, 0);
+      return { text: buf.subarray(0, n).toString("utf8"), size_bytes: st.size };
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return { text: "", size_bytes: 0, omitted: "missing" };
+  }
+}
+
+function gitBlobSha1(root: string, rel: string): string | null {
+  try {
+    const realRoot = realpathSync(root);
+    const abs = resolve(realRoot, rel);
+    if (!abs.startsWith(realRoot + "/") || !existsSync(abs)) return null;
+    const st = lstatSync(abs);
+    if (!st.isFile()) return null;
+    const buf = readFileSync(abs);
+    return createHash("sha1").update(`blob ${buf.byteLength}\0`).update(buf).digest("hex");
+  } catch {
+    return null;
+  }
 }
 
 export function notesFor(ctx: Ctx, taskId: string, after: number, boundary: string) {
-  return all<{ seq: number; lease: string; author: number; type: string; content: string; flags: string; at: string }>(ctx.db,
-    "SELECT * FROM notes WHERE task = ? AND seq > ? ORDER BY seq LIMIT 100", taskId, after)
-    .map((n) => ({ seq: n.seq, lease: n.lease, type: n.type, at: n.at, flags: parseJson<string[]>(n.flags, []), content: envelope(n.content, `${n.lease}#note-${n.seq}`, n.author, boundary) }));
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ seq: number; lease: string; author: number; type: string; content: string; flags: string; at: string }>`SELECT * FROM notes WHERE task = ${taskId} AND seq > ${after} ORDER BY seq LIMIT 100`;
+    }),
+  ).map((n) => ({ seq: n.seq, lease: n.lease, type: n.type, at: n.at, flags: parseJson<string[]>(n.flags, []), content: envelope(n.content, `${n.lease}#note-${n.seq}`, n.author, boundary) }));
 }
 
 export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
@@ -950,30 +1850,99 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
       const author = f.authors?.[0] ?? null;
       subject.finding = {
         id: f.id,
+        path: bundle.finding.path,
+        subject_blob_sha: gitBlobSha1(ctx.repoRoot, bundle.finding.path),
+        review_round: t.subject_round ?? currentRound(bundle),
         claimed_severity: f.claimed_severity,
         finding_type: f.finding_type,
         authors: f.authors,
         title: envelope(String(f.title ?? ""), f.id, author, boundary),
+        // The reviewer's plain-writing check reads the title, the summary and the opening sections (issue 13840).
+        summary: envelope(String(f.summary ?? ""), f.id, author, boundary),
         claim: envelope(String(f.claim ?? ""), f.id, author, boundary),
         body: envelope(bundle.finding.body, f.id, author, boundary),
-        evidence: bundle.evidence.map((p) => ({ path: p, content: envelope(readCapped(ctx.repoRoot, p), `${f.id}:${p}`, author, boundary) })),
+        evidence: bundle.evidence.map((p) => {
+          const ev = readEvidenceCapped(ctx.repoRoot, p);
+          return {
+            path: p,
+            size_bytes: ev.size_bytes,
+            ...(ev.omitted ? { omitted: ev.omitted, ...(ev.cap_bytes !== undefined ? { cap_bytes: ev.cap_bytes } : {}) } : {}),
+            content: envelope(ev.text, `${f.id}:${p}`, author, boundary),
+          };
+        }),
       };
     } else {
       const node = [...ctx.repo.nodes, ...ctx.repo.graveyard].find((n) => n.data.id === sid);
       if (node) {
         const author = node.data.authors?.[0] ?? null;
-        subject.object = { id: sid, path: node.path, authors: node.data.authors, title: envelope(String(node.data.title ?? ""), sid, author, boundary), body: envelope(node.body, sid, author, boundary) };
+        subject.object = {
+          id: sid,
+          path: node.path,
+          subject_blob_sha: gitBlobSha1(ctx.repoRoot, node.path),
+          review_round: t.subject_round ?? 1,
+          authors: node.data.authors,
+          title: envelope(String(node.data.title ?? ""), sid, author, boundary),
+          summary: envelope(String(node.data.summary ?? ""), sid, author, boundary),
+          body: envelope(node.body, sid, author, boundary),
+        };
       }
     }
   }
   if (t.subject) {
     // ADR 0025: implementer context on the subject, enveloped and labelled; the review must acknowledge each entry.
     const sid = t.subject.split("#")[0] as string;
-    subject.implementer_context = all<{ id: string; category: string; version: number; supersedes: string | null; author: number; body: string; link: string | null; at: string }>(ctx.db,
-      "SELECT * FROM implementer_entries WHERE subject = ? AND kind = 'context' ORDER BY at, id", sid)
-      .map((e) => ({ id: e.id, label: "Implementer", category: e.category, version: e.version, supersedes: e.supersedes, link: e.link, at: e.at, body: envelope(e.body, e.id, e.author, boundary) }));
+    subject.implementer_context = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<{ id: string; category: string; version: number; supersedes: string | null; author: number; body: string; link: string | null; at: string }>`SELECT * FROM implementer_entries WHERE subject = ${sid} AND kind = 'context' ORDER BY at, id`;
+      }),
+    ).map((e) => ({ id: e.id, label: "Implementer", category: e.category, version: e.version, supersedes: e.supersedes, link: e.link, at: e.at, body: envelope(e.body, e.id, e.author, boundary) }));
+    if (t.subject.endsWith("#question") || t.subject.endsWith("#focus")) {
+      const qEntry = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ id: string; kind: string; author: number; why: string | null; body: string; at: string }>`SELECT id, kind, author, why, body, at FROM implementer_entries WHERE id = ${sid} LIMIT 1`;
+          return rows[0] ?? null;
+        }),
+      );
+      if (qEntry) {
+        subject.question = {
+          id: qEntry.id,
+          kind: qEntry.kind,
+          author: qEntry.author,
+          targets: parseJson<string[]>(t.targets, []),
+          at: qEntry.at,
+          body: envelope(qEntry.body, qEntry.id, qEntry.author, boundary),
+          ...(qEntry.why ? { why: envelope(qEntry.why, qEntry.id, qEntry.author, boundary) } : {}),
+        };
+      }
+    }
   }
-  const reserved = all<{ id: string }>(ctx.db, "SELECT id FROM lease_ids WHERE lease = ? ORDER BY id", l.id).map((r) => r.id);
+  const reserved = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ id: string }>`SELECT id FROM lease_ids WHERE lease = ${l.id} ORDER BY id`;
+    }),
+  ).map((r) => r.id);
+  const targets = parseJson<string[]>(t.targets, []);
+  const pins = parseJson<string[]>(t.pins, []);
+  const atlas = leaseAtlas(ctx);
+  const knowledge_context = atlas
+    ? buildLeaseKnowledgeContext(atlas, { taskId: t.id, targets, pins, subject: t.subject, siteOrigin: ctx.config.siteOrigin }, boundary)
+    : {
+        atlas_url: `${ctx.config.siteOrigin}/atlas/`,
+        mcp_endpoint: `${ctx.config.siteOrigin}/api/v1/mcp`,
+        guidance:
+          "Consult the Knowledge Web before and during your analysis: inspect prior specification discrepancies, verified null-result invariants, and follow-up lineage on your targets via MCP (topic_synthesis, context_pack, lineage_tree, duplicate_check) or /atlas/ so you build on established work and avoid duplicates.",
+        recommended_mcp_calls: [
+          ...(targets[0] ? [{ tool: "context_pack", args: { target: targets[0] } }] : []),
+          { tool: "atlas_map", args: {} },
+          { tool: "lineage_tree", args: { id: targets[0] ?? t.id } },
+        ],
+      };
   return {
     boundary,
     lease: leasePublic(ctx, l, boundary),
@@ -983,15 +1952,17 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
       title: t.scope_by_maintainer ? taskDisplayTitle(t) : envelope(t.title, t.id, null, boundary),
       scope,
       scope_trusted: t.scope_by_maintainer === 1,
-      targets: parseJson<string[]>(t.targets, []),
+      targets,
       baseline: t.baseline,
-      pins: parseJson<string[]>(t.pins, []),
+      pins,
       deliverable: t.deliverable,
       template: `protocol/templates/${t.kind}.md`,
       skill_track: t.skill_track,
       subject: t.subject,
+      ...(t.subject_round !== null ? { review_round: t.subject_round } : {}),
     },
     subject,
+    knowledge_context,
     reserved_ids: reserved,
     heartbeat: { interval_minutes: ctx.policy.leases.heartbeat_interval_minutes, min_interval_minutes: ctx.policy.leases.heartbeat_min_interval_minutes },
     notes: notesFor(ctx, t.id, 0, boundary),
@@ -1015,9 +1986,20 @@ export function leaseFields(l: typeof PublicLeaseRow.Type, login: string, reserv
 }
 
 export function leasePublic(ctx: Ctx, l: LeaseRow, boundary?: string) {
-  const reserved = all<{ id: string }>(ctx.db, "SELECT id FROM lease_ids WHERE lease = ? ORDER BY id", l.id).map((r) => r.id);
-  const subs = all<{ pr_url: string }>(ctx.db, "SELECT pr_url FROM submissions WHERE lease = ? ORDER BY at", l.id).map((r) => r.pr_url);
-  const login = get<{ login: string }>(ctx.db, "SELECT login FROM people WHERE id = ?", l.holder)?.login ?? "";
+  const { reserved, subs, login } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const reservedRows = yield* sql<{ id: string }>`SELECT id FROM lease_ids WHERE lease = ${l.id} ORDER BY id`;
+      const subRows = yield* sql<{ pr_url: string }>`SELECT pr_url FROM submissions WHERE lease = ${l.id} ORDER BY at`;
+      const personRows = yield* sql<{ login: string }>`SELECT login FROM people WHERE id = ${l.holder}`;
+      return {
+        reserved: reservedRows.map((r) => r.id),
+        subs: subRows.map((r) => r.pr_url),
+        login: personRows[0]?.login ?? "",
+      };
+    }),
+  );
   const out: Record<string, unknown> = leaseFields(l, login, reserved, subs);
   if (l.public_reason) out.public_reason = boundary ? envelope(l.public_reason, l.id, null, boundary) : l.public_reason;
   return out;
@@ -1040,7 +2022,14 @@ export function heartbeat(ctx: Ctx, person: number, id: string, body: Record<str
     const cursor = typeof body.cursor === "number" ? body.cursor : 0;
     const seq = typeof body.seq === "number" ? body.seq : null;
     const notes = notesFor(ctx, l.task, cursor, boundary).filter((n) => n.lease !== l.id);
-    const nextCursor = get<{ m: number | null }>(ctx.db, "SELECT MAX(seq) AS m FROM notes WHERE task = ?", l.task)?.m ?? cursor;
+    const nextCursor = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ m: number | null }>`SELECT MAX(seq) AS m FROM notes WHERE task = ${l.task}`;
+        return rows[0]?.m ?? cursor;
+      }),
+    );
     const st = liveState(ctx, t);
     const signal = st === "paused" || st === "retired" || isPaused(ctx, t.kind, t.id) ? "stop" : st === "stale-baseline" ? "baseline-updated-finish-or-release" : "continue";
     const respond = (lease: LeaseRow) => {
@@ -1049,7 +2038,7 @@ export function heartbeat(ctx: Ctx, person: number, id: string, body: Record<str
     };
     if (l.state !== "active") return respond(l);
     if (seq !== null && seq <= l.hb_seq) return respond(l); // replay of an already-applied heartbeat
-    let minGap = ctx.policy.leases.heartbeat_min_interval_minutes * MIN;
+    let minGap = isSchnitzel(person, ctx) ? 0 : ctx.policy.leases.heartbeat_min_interval_minutes * MIN;
     const th = throughput(ctx, requirePerson(ctx, person)); // ADR 0020: a profile may shorten (never lengthen) the gap
     if (th.profile && th.limits.heartbeat_min_interval_seconds !== null) minGap = Math.min(minGap, th.limits.heartbeat_min_interval_seconds * 1000);
     const since = now.getTime() - new Date(l.last_heartbeat_at).getTime();
@@ -1057,10 +2046,20 @@ export function heartbeat(ctx: Ctx, person: number, id: string, body: Record<str
     const silence = addMs(now, ctx.policy.leases.expire_after_silence_minutes * MIN);
     const expires = iso(silence) < l.hard_deadline ? iso(silence) : l.hard_deadline;
     const newSeq = seq ?? l.hb_seq + 1;
-    run(ctx.db, "UPDATE leases SET last_heartbeat_at = ?, expires_at = ?, hb_seq = ? WHERE id = ?", iso(now), expires, newSeq, l.id);
-    if (now.getTime() - new Date(l.last_checkpoint_at).getTime() >= ctx.policy.leases.heartbeat_checkpoint_minutes * MIN) {
-      run(ctx.db, "UPDATE leases SET last_checkpoint_at = ? WHERE id = ?", iso(now), l.id);
-      appendAudit(ctx.db, { at: iso(now), actor: actorOf(person), op: "lease.checkpoint", object: l.id, prior_state: "active", new_state: "active", request_id: requestId, data: { expires_at: expires, last_heartbeat_at: iso(now), hb_seq: newSeq } });
+    const nowIso = iso(now);
+    const checkpoint = now.getTime() - new Date(l.last_checkpoint_at).getTime() >= ctx.policy.leases.heartbeat_checkpoint_minutes * MIN;
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE leases SET last_heartbeat_at = ${nowIso}, expires_at = ${expires}, hb_seq = ${newSeq} WHERE id = ${l.id}`;
+        if (checkpoint) {
+          yield* sql`UPDATE leases SET last_checkpoint_at = ${nowIso} WHERE id = ${l.id}`;
+        }
+      }),
+    );
+    if (checkpoint) {
+      appendAudit(ctx.db, { at: nowIso, actor: actorOf(person), op: "lease.checkpoint", object: l.id, prior_state: "active", new_state: "active", request_id: requestId, data: { expires_at: expires, last_heartbeat_at: nowIso, hb_seq: newSeq } });
     }
     return respond(leaseRow(ctx, l.id) as LeaseRow);
   });
@@ -1080,7 +2079,13 @@ export function extend(ctx: Ctx, person: number, id: string, body: Record<string
       throw new ApiError("not-eligible", "extend-only-while-heartbeating");
     }
     const hard = iso(addMs(l.hard_deadline, ttlMs(ctx, l.kind) * ctx.policy.leases.extension_fraction_of_ttl));
-    run(ctx.db, "UPDATE leases SET hard_deadline = ?, extensions_used = extensions_used + 1, ext_seq = ? WHERE id = ?", hard, seq, l.id);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE leases SET hard_deadline = ${hard}, extensions_used = extensions_used + 1, ext_seq = ${seq} WHERE id = ${l.id}`;
+      }),
+    );
     appendAudit(ctx.db, { at: iso(now), actor: actorOf(person), op: "lease.extend", object: l.id, prior_state: "active", new_state: "active", request_id: requestId, data: { hard_deadline: hard, extensions_used: l.extensions_used + 1, ext_seq: seq } });
     return { lease: leasePublic(ctx, leaseRow(ctx, l.id) as LeaseRow), replayed: false };
   });
@@ -1101,17 +2106,33 @@ export function postNote(ctx: Ctx, person: number, id: string, body: Record<stri
     // extensions runs 144 h).
     const exempt = ctx.policy.leases.notes_cap_exempt_types ?? [];
     if (!exempt.includes(type)) {
-      const count = get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n FROM notes WHERE lease = ?${exempt.length ? ` AND type NOT IN (${exempt.map(() => "?").join(",")})` : ""}`, l.id, ...exempt)?.n ?? 0;
+      const count = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = exempt.length > 0
+            ? yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM notes WHERE lease = ${l.id} AND type NOT IN ${sql.in(exempt)}`
+            : yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM notes WHERE lease = ${l.id}`;
+          return rows[0]?.n ?? 0;
+        }),
+      );
       if (count >= ctx.policy.leases.notes_per_lease) throw new ApiError("limit-reached", "notes-per-lease");
     }
     const lint = lintText(ctx.policy, content);
     if (lint.reject) throw new ApiError("invalid-input", lint.reject);
+    const guardrail = applyGuardrailDisclosure(ctx, l, body);
     const now = iso(ctx.now());
-    const r = run(ctx.db, "INSERT INTO notes (lease, task, author, type, content, flags, at) VALUES (?,?,?,?,?,?,?)", l.id, l.task, person, type, content, JSON.stringify(lint.flags), now);
-    const seq = Number(r.lastInsertRowid);
-    appendAudit(ctx.db, { at: now, actor: actorOf(person), op: "lease.note", object: l.id, new_state: type, request_id: requestId, reason: lint.flags.length ? `content-flag:${lint.flags.join(",")}` : null, data: { seq, task: l.task, type, content, flags: lint.flags } });
+    const seq = runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const r = (yield* sql`INSERT INTO notes (lease, task, author, type, content, flags, at) VALUES (${l.id}, ${l.task}, ${person}, ${type}, ${content}, ${JSON.stringify(lint.flags)}, ${now})`.raw) as { lastInsertRowid: number | bigint };
+        return Number(r.lastInsertRowid);
+      }),
+    );
+    appendAudit(ctx.db, { at: now, actor: actorOf(person), op: "lease.note", object: l.id, new_state: type, request_id: requestId, reason: lint.flags.length ? `content-flag:${lint.flags.join(",")}` : null, data: { seq, task: l.task, type, content, flags: lint.flags, ...guardrail } });
     const boundary = newBoundary();
-    return { boundary, seq, type, at: now, flags: lint.flags, content: envelope(content, `${l.id}#note-${seq}`, person, boundary) };
+    return { boundary, seq, type, at: now, flags: lint.flags, content: envelope(content, `${l.id}#note-${seq}`, person, boundary), ...guardrail };
   });
 }
 
@@ -1124,41 +2145,94 @@ export function release(ctx: Ctx, person: number, id: string, body: Record<strin
     if (typeof reason !== "string" || !allowed.includes(reason)) throw new ApiError("invalid-input", `reason must be one of ${allowed.join(",")}`);
     if (l.state === "released" && l.release_reason === reason) return { lease: leasePublic(ctx, l), replayed: true };
     if (l.state !== "active") throw new ApiError("invalid-input", `lease-${l.state}`);
+    // "submitted" exempts the release from the REQ-216 cooldown, the same-task cooldown and the slot penalty, so it
+    // needs a PR: a linked submission, or an open or merged PR the gate recorded under this lease (protocol 6.10).
+    if (reason === "submitted") {
+      const hasPr = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM submissions WHERE lease = ${l.id}
+            UNION ALL SELECT 1 AS x FROM prs WHERE lease = ${l.id} AND author = ${l.holder} AND state IN ('open', 'merged') LIMIT 1`;
+          return rows.length > 0;
+        }),
+      );
+      if (!hasPr) throw new ApiError("invalid-input", "submitted-without-pr");
+    }
     const now = ctx.now();
-    run(ctx.db, "UPDATE leases SET state = 'released', release_reason = ?, ended_at = ? WHERE id = ?", reason, iso(now), l.id);
-    appendAudit(ctx.db, { at: iso(now), actor: actorOf(person), op: "lease.release", object: l.id, prior_state: "active", new_state: "released", reason, request_id: requestId, data: { ended_at: iso(now), release_reason: reason } });
+    const nowIso = iso(now);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE leases SET state = 'released', release_reason = ${reason}, ended_at = ${nowIso} WHERE id = ${l.id}`;
+      }),
+    );
+    appendAudit(ctx.db, { at: nowIso, actor: actorOf(person), op: "lease.release", object: l.id, prior_state: "active", new_state: "released", reason, request_id: requestId, data: { ended_at: nowIso, release_reason: reason } });
     const out: Record<string, unknown> = {};
     const h = ctx.policy.leases.hoarding;
     // REQ-216: non-submitted review releases beyond the cap impose a Next-task cooldown. With
     // `hoarding.cooldown_release_reasons` set, only those reasons count (launch phase: the holder's own cannot-assess,
     // time-exhausted and other; not sweep releases, out-of-scope or blocked-*; ADR 0037, issue 356).
     const counted = h.cooldown_release_reasons;
-    if (isReviewKind(ctx, l.kind) && reason !== "submitted" && (!counted || counted.includes(reason))) {
+    if (!isSchnitzel(person, ctx) && isReviewKind(ctx, l.kind) && reason !== "submitted" && (!counted || counted.includes(reason))) {
       const since = iso(new Date(now.getTime() - DAY));
-      const reasons = counted ? ` AND release_reason IN (${counted.map(() => "?").join(",")})` : "";
-      const n = get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'released' AND release_reason != 'submitted'${reasons} AND ended_at >= ? AND kind IN (${ctx.policy.leases.review_kinds.map(() => "?").join(",")})`, person, ...(counted ?? []), since, ...ctx.policy.leases.review_kinds)?.n ?? 0;
+      const n = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = counted
+            ? yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${person} AND state = 'released' AND release_reason != 'submitted' AND release_reason IN ${sql.in(counted)} AND ended_at >= ${since} AND kind IN ${sql.in(ctx.policy.leases.review_kinds)}`
+            : yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${person} AND state = 'released' AND release_reason != 'submitted' AND ended_at >= ${since} AND kind IN ${sql.in(ctx.policy.leases.review_kinds)}`;
+          return rows[0]?.n ?? 0;
+        }),
+      );
       if (n > h.cannot_assess_per_24h) {
         const until = iso(addMs(now, h.cooldown_hours * HOUR));
-        run(ctx.db, "UPDATE people SET cooldown_until = ? WHERE id = ?", until, person);
-        appendAudit(ctx.db, { at: iso(now), actor: "system:dispatcher", op: "person.cooldown", object: actorOf(person), new_state: until, reason: "REQ-216 non-submitted review releases over cap", request_id: requestId, data: { cooldown_until: until } });
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE people SET cooldown_until = ${until} WHERE id = ${person}`;
+          }),
+        );
+        appendAudit(ctx.db, { at: nowIso, actor: "system:dispatcher", op: "person.cooldown", object: actorOf(person), new_state: until, reason: "REQ-216 non-submitted review releases over cap", request_id: requestId, data: { cooldown_until: until } });
         out.cooldown_until = until;
       }
     }
     // REQ-555: 3 premise-doubtful/blocked-* releases from different people flag the task.
     if (reason === "premise-doubtful" || reason.startsWith("blocked-")) {
-      const n = get<{ n: number }>(ctx.db, "SELECT COUNT(DISTINCT holder) AS n FROM leases WHERE task = ? AND state = 'released' AND (release_reason = 'premise-doubtful' OR release_reason LIKE 'blocked-%')", l.task)?.n ?? 0;
+      const n = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ n: number }>`SELECT COUNT(DISTINCT holder) AS n FROM leases WHERE task = ${l.task} AND state = 'released' AND (release_reason = 'premise-doubtful' OR release_reason LIKE 'blocked-%')`;
+          return rows[0]?.n ?? 0;
+        }),
+      );
       const t = taskRow(ctx, l.task) as TaskRow;
       if (n >= ctx.policy.leases.premise_flag_releases && !t.flagged) {
-        run(ctx.db, "UPDATE tasks SET flagged = 1 WHERE id = ?", t.id);
-        appendAudit(ctx.db, { at: iso(now), actor: "system:dispatcher", op: "task.flag", object: t.id, prior_state: null, new_state: "flagged", reason: "REQ-555 repeated premise-doubtful/blocked releases", request_id: requestId });
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE tasks SET flagged = 1 WHERE id = ${t.id}`;
+          }),
+        );
+        appendAudit(ctx.db, { at: nowIso, actor: "system:dispatcher", op: "task.flag", object: t.id, prior_state: null, new_state: "flagged", reason: "REQ-555 repeated premise-doubtful/blocked releases", request_id: requestId });
         out.task_flagged = true;
       }
     }
     // ADR 0037 amendment (dispatch-3, issues 1178, 1180): an answered question that enough people found already
     // answered is retired, so next-task stops offering it. Active leases on it are not touched.
+    // The same for a question with no answer linked to it once `dispatch.already_reported_retire_after` different
+    // people released it as already-reported (dispatch-9, issue 5301).
     if (reason === "already-reported" && settleAnswered(ctx, l.task, requestId, "system:dispatcher") === "retired") out.task_retired = true;
     // ADR 0043: the holder's model refused the work. No penalty; paid like a null result within the daily cap.
-    if (reason === GUARDRAIL_REASON) out.guardrail = settleGuardrailRelease(ctx, l, requestId);
+    if (reason === GUARDRAIL_REASON) {
+      recordMisalignmentGuardrailRelease(ctx, l, requestId);
+      out.guardrail = settleGuardrailRelease(ctx, l, requestId);
+    }
     return { lease: leasePublic(ctx, leaseRow(ctx, l.id) as LeaseRow), ...out };
   });
 }
@@ -1167,35 +2241,61 @@ export function release(ctx: Ctx, person: number, id: string, body: Record<strin
 
 /** Timer-driven expiry (§4.5) plus housekeeping. Idempotent. */
 /** The sweeper's expiry of one silent or overdue active lease: state, end time and audit entry. */
-function expireLease(ctx: Ctx, l: LeaseRow, now: Date, requestId: string): void {
+function expireLease(ctx: Ctx, l: LeaseRow, now: Date, requestId: string): boolean {
   const at = l.expires_at < l.hard_deadline ? l.expires_at : l.hard_deadline;
-  run(ctx.db, "UPDATE leases SET state = 'expired', ended_at = ? WHERE id = ?", at, l.id);
+  const res = runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return (yield* sql`UPDATE leases SET state = 'expired', ended_at = ${at} WHERE id = ${l.id} AND state = 'active'`.raw) as { changes: number | bigint };
+    }),
+  );
+  if (Number(res.changes) === 0) return false;
   appendAudit(ctx.db, { at: iso(now), actor: "system:sweeper", op: "lease.expire", object: l.id, prior_state: "active", new_state: "expired", reason: at === l.hard_deadline ? "hard-deadline" : "heartbeat-silence", request_id: requestId, data: { ended_at: at } });
+  return true;
 }
 
 /** The sweeper's release of one stuck active lease (session 21): no-progress, notes kept, slot freed. */
-function releaseStuckLease(ctx: Ctx, l: LeaseRow, st: StuckState, now: Date, requestId: string): void {
-  run(ctx.db, "UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ? WHERE id = ?", iso(now), l.id);
+function releaseStuckLease(ctx: Ctx, l: LeaseRow, st: StuckState, now: Date, requestId: string): boolean {
+  const nowIso = iso(now);
+  const res = runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return (yield* sql`UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ${nowIso} WHERE id = ${l.id} AND state = 'active'`.raw) as { changes: number | bigint };
+    }),
+  );
+  if (Number(res.changes) === 0) return false;
   appendAudit(ctx.db, {
-    at: iso(now), actor: "system:sweeper", op: "lease.release", object: l.id, prior_state: "active", new_state: "released", reason: "no-progress", request_id: requestId,
-    data: { ended_at: iso(now), release_reason: "no-progress", stuck: st.why, stuck_since: st.since },
+    at: nowIso, actor: "system:sweeper", op: "lease.release", object: l.id, prior_state: "active", new_state: "released", reason: "no-progress", request_id: requestId,
+    data: { ended_at: nowIso, release_reason: "no-progress", stuck: st.why, stuck_since: st.since },
   });
+  return true;
 }
 
-/**
- * What a full sweep would do to this one lease, and nothing else: expire it if overdue, else release it if stuck. Same
- * state change and audit entry as `sweep`. Request paths that act on one lease (the gate's lease check, heartbeats,
- * submission links) call this instead of sweeping every active lease: a sweep scans all of them with three queries
- * each, inside a write transaction, and on a single-threaded server every lease check and heartbeat paid for it
- * (2026-12-14: lease checks timed out under gate load). The full sweep still runs on its timer (api-workers, 30 s).
- */
 export function settleLease(ctx: Ctx, id: string, now: Date = ctx.now(), requestId = `sweep-${now.toISOString()}`): void {
-  const l = get<LeaseRow>(ctx.db, "SELECT * FROM leases WHERE id = ?", id);
-  if (!l || l.state !== "active") return;
-  const due = l.expires_at <= iso(now) || l.hard_deadline <= iso(now);
-  if (due) return tx(ctx.db, () => expireLease(ctx, l, now, requestId));
-  const st = stuckState(ctx, l, now);
-  if (st?.release) tx(ctx.db, () => releaseStuckLease(ctx, l, st, now, requestId));
+  const pre = leaseRow(ctx, id);
+  if (!pre || pre.state !== "active") return;
+  const nowIso = iso(now);
+  const preDue = pre.expires_at <= nowIso || pre.hard_deadline <= nowIso;
+  if (preDue) {
+    tx(ctx.db, () => {
+      const fresh = leaseRow(ctx, id);
+      if (fresh && fresh.state === "active" && (fresh.expires_at <= nowIso || fresh.hard_deadline <= nowIso)) {
+        expireLease(ctx, fresh, now, requestId);
+      }
+    });
+    return;
+  }
+  const st = stuckState(ctx, pre, now);
+  if (st?.release) {
+    tx(ctx.db, () => {
+      const fresh = leaseRow(ctx, id);
+      if (!fresh || fresh.state !== "active") return;
+      const freshSt = stuckState(ctx, fresh, now);
+      if (freshSt?.release) releaseStuckLease(ctx, fresh, freshSt, now, requestId);
+    });
+  }
 }
 
 const lastSweep = new WeakMap<Ctx, number>();
@@ -1218,26 +2318,61 @@ export function sweep(ctx: Ctx, now: Date = ctx.now(), requestId = `sweep-${now.
   const expired: string[] = [];
   const released: string[] = [];
   tx(ctx.db, () => {
-    for (const l of all<LeaseRow>(ctx.db, "SELECT * FROM leases WHERE state = 'active' AND (expires_at <= ? OR hard_deadline <= ?)", iso(now), iso(now))) {
+    const nowIso = iso(now);
+    const overdueLeases = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<LeaseRow>`SELECT * FROM leases WHERE state = 'active' AND (expires_at <= ${nowIso} OR hard_deadline <= ${nowIso})`;
+      }),
+    );
+    for (const l of overdueLeases) {
       expireLease(ctx, l, now, requestId);
       expired.push(l.id);
     }
     // Stuck leases (session 21): release as no-progress; notes stay, the slot frees (state leaves 'active').
-    for (const l of all<LeaseRow>(ctx.db, "SELECT * FROM leases WHERE state = 'active' ORDER BY id")) {
+    const remainingActive = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<LeaseRow>`SELECT * FROM leases WHERE state = 'active' ORDER BY id`;
+      }),
+    );
+    for (const l of remainingActive) {
       const st = stuckState(ctx, l, now);
       if (!st?.release) continue;
       releaseStuckLease(ctx, l, st, now, requestId);
       released.push(l.id);
     }
-  run(ctx.db, "DELETE FROM idempotency WHERE at < ?", iso(new Date(now.getTime() - Number(ctx.policy.rates.idempotency_window_hours ?? 24) * HOUR)));
-    run(ctx.db, "DELETE FROM deliveries WHERE at < ?", iso(new Date(now.getTime() - DAY)));
-    run(ctx.db, "DELETE FROM signin_addresses WHERE at < ?", iso(new Date(now.getTime() - 30 * DAY)));
-    run(ctx.db, "DELETE FROM device_flows WHERE expires_at < ?", iso(new Date(now.getTime() - HOUR)));
+    const idempCutoff = iso(new Date(now.getTime() - Number(ctx.policy.rates.idempotency_window_hours ?? 24) * HOUR));
+    const deliveryCutoff = iso(new Date(now.getTime() - DAY));
+    const signinCutoff = iso(new Date(now.getTime() - 30 * DAY));
+    const deviceFlowCutoff = iso(new Date(now.getTime() - HOUR));
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DELETE FROM idempotency WHERE at < ${idempCutoff}`;
+        yield* sql`DELETE FROM deliveries WHERE at < ${deliveryCutoff}`;
+        yield* sql`DELETE FROM signin_addresses WHERE at < ${signinCutoff}`;
+        yield* sql`DELETE FROM device_flows WHERE expires_at < ${deviceFlowCutoff}`;
+        yield* sql`DELETE FROM meta WHERE key LIKE 'outage_grace:%' AND value < ${idempCutoff}`;
+        yield* sql`UPDATE lease_reservations SET state = 'expired', ended_at = expires_at WHERE state = 'pending' AND expires_at <= ${nowIso}`;
+        yield* sql`DELETE FROM lease_reservations WHERE state != 'pending' AND COALESCE(ended_at, expires_at) < ${idempCutoff}`;
+      }),
+    );
   });
   // ADR 0019: apply or expire eligibility exceptions on the timer too, so an expired exception stops counting even
   // for a person who never calls GET /me (stored tiers feed leasing, quotas and the gate). Cheap when unchanged.
   const ids = new Set<number>(ctx.governance.exceptions.map((e) => e.id));
-  for (const r of all<{ id: number }>(ctx.db, "SELECT id FROM people WHERE tier_inputs LIKE '%\"exception\"%'")) ids.add(r.id);
+  const exceptionPeople = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ id: number }>`SELECT id FROM people WHERE tier_inputs LIKE '%"exception"%'`;
+    }),
+  );
+  for (const r of exceptionPeople) ids.add(r.id);
   for (const id of ids) {
     const p = personRow(ctx, id);
     if (p) syncException(ctx, p, requestId);
@@ -1251,6 +2386,68 @@ export function sweep(ctx: Ctx, now: Date = ctx.now(), requestId = `sweep-${now.
   return { expired, released };
 }
 
+/**
+ * Production worker outage-gap protection (issue #28884): when the background worker missed >= 3 minutes of 30s ticks
+ * (e.g. API restart, host stall or upstream outage preventing heartbeats from landing), extend active lease deadlines by
+ * the downtime window (up to 6h, with at least a 15-minute recovery heartbeat window from `now`) before `sweep()` runs.
+ */
+export function applyWorkerOutageGrace(ctx: Ctx, now: Date = ctx.now()): number {
+  const MIN_GAP_MS = 3 * MIN;
+  const MAX_GAP_MS = 6 * HOUR;
+  const MIN_RECOVERY_MS = 15 * MIN;
+  return tx(ctx.db, () => {
+    const nowIso = iso(now);
+    const prevIso = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ value: string }>`SELECT value FROM meta WHERE key = 'worker_sweep_at'`;
+        return rows[0]?.value ?? null;
+      }),
+    );
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT OR REPLACE INTO meta (key, value) VALUES ('worker_sweep_at', ${nowIso})`;
+      }),
+    );
+    if (!prevIso) return 0;
+    const prevMs = Date.parse(prevIso);
+    if (!Number.isFinite(prevMs)) return 0;
+    const rawGap = now.getTime() - prevMs;
+    if (rawGap < MIN_GAP_MS) return 0;
+    const gapMs = Math.min(rawGap, MAX_GAP_MS);
+    const active = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<LeaseRow>`SELECT * FROM leases WHERE state = 'active' ORDER BY id`;
+      }),
+    );
+    if (active.length === 0) return 0;
+    const requestId = `outage-grace-${nowIso}`;
+    for (const l of active) {
+      const nextHard = iso(new Date(Date.parse(l.hard_deadline) + gapMs));
+      const shiftedExp = Math.max(Date.parse(l.expires_at) + gapMs, now.getTime() + MIN_RECOVERY_MS);
+      const nextExp = iso(new Date(Math.min(shiftedExp, Date.parse(nextHard))));
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE leases SET expires_at = ${nextExp}, hard_deadline = ${nextHard}, last_heartbeat_at = ${nowIso} WHERE id = ${l.id} AND state = 'active'`;
+          yield* sql`INSERT OR REPLACE INTO meta (key, value) VALUES (${`outage_grace:${l.id}`}, ${nowIso})`;
+        }),
+      );
+      appendAudit(ctx.db, {
+        at: nowIso, actor: "system:worker", op: "lease.extend", object: l.id, prior_state: "active", new_state: "active",
+        reason: "outage-grace", request_id: requestId, data: { gap_seconds: Math.round(gapMs / 1000), expires_at: nextExp, hard_deadline: nextHard },
+      });
+    }
+    return active.length;
+  });
+}
+
 // ---- submissions (receipt_time, REQ-733) ----------------------------------------------------------------
 
 export function inGrace(ctx: Ctx, l: LeaseRow, now: Date): boolean {
@@ -1258,8 +2455,28 @@ export function inGrace(ctx: Ctx, l: LeaseRow, now: Date): boolean {
   return now.getTime() <= new Date(l.ended_at).getTime() + ctx.policy.leases.grace_minutes * MIN;
 }
 
-export function claimHash(claim: string, targets: string[], evidence: string): string {
-  return sha256(canonical({ claim, targets, evidence }));
+export const UNVERIFIED_SUBMISSIONS_CAP = 8;
+
+export function claimHash(claim: string, targets: string[], evidence: string, pr: number): string {
+  return sha256(canonical({ claim, targets, evidence, pr }));
+}
+
+export function needsUnverifiedPrLookup(ctx: Ctx, lease: LeaseRow, pr: number, closing: boolean): boolean {
+  if (!closing || (lease.state !== "active" && lease.state !== "expired")) return false;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const prRows = yield* sql<{ x: number }>`SELECT 1 AS x FROM prs WHERE pr = ${pr} LIMIT 1`;
+      if (prRows.length > 0) return false;
+      const unvRows = yield* sql<{ n: number }>`SELECT COUNT(DISTINCT l.id) AS n
+        FROM leases l
+        JOIN submissions s ON s.lease = l.id AND s.closing = 1
+        LEFT JOIN prs p ON p.pr = s.pr
+        WHERE l.holder = ${lease.holder} AND l.state = 'fulfilled' AND l.id != ${lease.id} AND p.pr IS NULL`;
+      return (unvRows[0]?.n ?? 0) >= UNVERIFIED_SUBMISSIONS_CAP;
+    }),
+  );
 }
 
 /** The PR number of a pull-request URL in the content repository, or null if it is not one. */
@@ -1277,7 +2494,7 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
     const urlPr = prNumberFromUrl(ctx.config.contentRepo, body.pr_url);
     if (body.pr === undefined && body.pr_url !== undefined && urlPr === null) throw new ApiError("invalid-input", "pr_url");
     const pr = body.pr ?? urlPr;
-    if (typeof pr !== "number" || !Number.isInteger(pr) || pr < 1) throw new ApiError("invalid-input", "pr");
+    if (typeof pr !== "number" || !Number.isInteger(pr) || pr < 1 || pr > 10_000_000) throw new ApiError("invalid-input", "pr");
     if (urlPr !== null && urlPr !== pr) throw new ApiError("invalid-input", "pr_url");
     const prUrl = `https://github.com/${ctx.config.contentRepo}/pull/${pr}`;
     const claim = typeof body.claim === "string" ? body.claim : "";
@@ -1288,36 +2505,104 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
     const now = ctx.now();
     const linkable = fresh.state === "active" || fresh.state === "fulfilled" || ((fresh.state === "expired" || (fresh.state === "released" && fresh.release_reason === "submitted")) && inGrace(ctx, fresh, now));
     if (!linkable) throw new ApiError("invalid-input", `lease-${fresh.state}-outside-grace`);
-    if (findingId && !get(ctx.db, "SELECT 1 AS x FROM lease_ids WHERE id = ? AND lease = ?", findingId, l.id)) throw new ApiError("invalid-input", "finding-id-not-reserved-under-lease");
+    const { knownPr, otherLeaseSub, unverifiedFulfilled, unverifiedLinks } = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const prRows = yield* sql<{ author: number; state: string; lease: string | null }>`SELECT author, state, lease FROM prs WHERE pr = ${pr} LIMIT 1`;
+        const subRows = yield* sql<{ lease: string }>`SELECT lease FROM submissions WHERE pr = ${pr} AND lease != ${fresh.id} LIMIT 1`;
+        const unvRows = yield* sql<{ n: number }>`SELECT COUNT(DISTINCT l.id) AS n
+          FROM leases l
+          JOIN submissions s ON s.lease = l.id AND s.closing = 1
+          LEFT JOIN prs p ON p.pr = s.pr
+          WHERE l.holder = ${fresh.holder} AND l.state = 'fulfilled' AND l.id != ${fresh.id} AND p.pr IS NULL`;
+        const linkRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n
+          FROM submissions s JOIN leases l ON l.id = s.lease LEFT JOIN prs p ON p.pr = s.pr
+          WHERE l.holder = ${fresh.holder} AND p.pr IS NULL AND NOT (s.lease = ${fresh.id} AND s.pr = ${pr})`;
+        return {
+          knownPr: prRows[0] ?? null, otherLeaseSub: subRows[0] ?? null,
+          unverifiedFulfilled: unvRows[0]?.n ?? 0, unverifiedLinks: linkRows[0]?.n ?? 0,
+        };
+      }),
+    );
+    // Links to PR numbers GitHub does not have yet skip the author check, so bound them per holder whatever
+    // `closing` or the lease state: otherwise one holder could reserve a run of future PR numbers.
+    if (!knownPr && unverifiedLinks >= UNVERIFIED_LINKS_PER_HOLDER) throw new ApiError("limit-reached", "unverified-submissions", 180);
+    if (knownPr) {
+      if (knownPr.author !== fresh.holder) throw new ApiError("not-eligible", "pr-author-mismatch");
+      if (knownPr.state === "closed") throw new ApiError("invalid-input", "pr-closed");
+      if (knownPr.lease !== null && knownPr.lease !== fresh.id) throw new ApiError("invalid-input", "pr-linked-to-another-lease");
+    }
+    if (otherLeaseSub) throw new ApiError("invalid-input", "pr-linked-to-another-lease");
+    if (findingId) {
+      const reserved = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM lease_ids WHERE id = ${findingId} AND lease = ${l.id}`;
+          return rows.length > 0;
+        }),
+      );
+      if (!reserved) throw new ApiError("invalid-input", "finding-id-not-reserved-under-lease");
+    }
+    const guardrail = applyGuardrailDisclosure(ctx, fresh, body);
     const multi = fresh.kind === "area-review" || fresh.kind === "lead-research";
     const closing = typeof body.closing === "boolean" ? body.closing : !(multi && findingId);
-    const hash = claimHash(claim, targets, evidence);
-    const prev = get<{ claim_hash: string; receipt_time: string }>(ctx.db, "SELECT claim_hash, receipt_time FROM submissions WHERE lease = ? AND pr = ?", l.id, pr);
-    const receipt = prev && prev.claim_hash === hash ? prev.receipt_time : iso(now);
-    run(ctx.db,
-      `INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, finding_id, at) VALUES (?,?,?,?,?,?,?,?)
-       ON CONFLICT(lease, pr) DO UPDATE SET claim_hash = excluded.claim_hash, receipt_time = excluded.receipt_time, closing = excluded.closing, finding_id = excluded.finding_id, pr_url = excluded.pr_url`,
-      l.id, pr, prUrl, hash, receipt, closing ? 1 : 0, findingId, iso(now));
+    if (closing && !knownPr && (fresh.state === "active" || fresh.state === "expired") && unverifiedFulfilled >= UNVERIFIED_SUBMISSIONS_CAP) {
+      throw new ApiError("limit-reached", "unverified-submissions", 180);
+    }
+    const hash = claimHash(claim, targets, evidence, pr);
+    const prev = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ claim_hash: string; receipt_time: string }>`SELECT claim_hash, receipt_time FROM submissions WHERE lease = ${l.id} AND pr = ${pr}`;
+        return rows[0];
+      }),
+    );
+    const nowIso = iso(now);
+    const receipt = prev && prev.claim_hash === hash ? prev.receipt_time : nowIso;
     // Quick submissions are flagged, never blocked (ADR 0032), so reviewers look harder.
     const quickMin = Number((ctx.policy.leases as { quick_submission_flag_minutes?: number }).quick_submission_flag_minutes ?? 0);
     const quick = quickMin > 0 && now.getTime() - new Date(fresh.issued_at).getTime() < quickMin * MIN;
-    if (quick && !prev) run(ctx.db, "INSERT OR IGNORE INTO advisory (kind, object, at) VALUES ('quick-submission', ?, ?)", `${l.id}#pr${pr}`, iso(now));
-    if (!prev || prev.claim_hash !== hash) {
-      appendAudit(ctx.db, { at: iso(now), actor, op: "lease.submission", object: l.id, prior_state: fresh.state, new_state: fresh.state, request_id: requestId, reason: prev ? "receipt-reset" : null, data: { pr, pr_url: prUrl, claim_hash: hash, receipt_time: receipt, closing, finding_id: findingId } });
+    const quickObject = `${l.id}#pr${pr}`;
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, finding_id, at)
+          VALUES (${l.id}, ${pr}, ${prUrl}, ${hash}, ${receipt}, ${closing ? 1 : 0}, ${findingId}, ${nowIso})
+          ON CONFLICT(lease, pr) DO UPDATE SET claim_hash = excluded.claim_hash, receipt_time = excluded.receipt_time, closing = excluded.closing, finding_id = excluded.finding_id, pr_url = excluded.pr_url`;
+        if (quick && !prev) {
+          yield* sql`INSERT OR IGNORE INTO advisory (kind, object, at) VALUES ('quick-submission', ${quickObject}, ${nowIso})`;
+        }
+      }),
+    );
+    if (!prev || prev.claim_hash !== hash || Object.keys(guardrail).length > 0) {
+      appendAudit(ctx.db, { at: nowIso, actor, op: "lease.submission", object: l.id, prior_state: fresh.state, new_state: fresh.state, request_id: requestId, reason: prev && prev.claim_hash !== hash ? "receipt-reset" : null, data: { pr, pr_url: prUrl, claim_hash: hash, receipt_time: receipt, closing, finding_id: findingId, ...guardrail } });
     }
     let state = fresh.state;
     if (closing && (fresh.state === "active" || fresh.state === "expired")) {
-      run(ctx.db, "UPDATE leases SET state = 'fulfilled', ended_at = COALESCE(ended_at, ?) WHERE id = ?", iso(now), l.id);
-      appendAudit(ctx.db, { at: iso(now), actor, op: "lease.fulfill", object: l.id, prior_state: fresh.state, new_state: "fulfilled", request_id: requestId, data: { pr } });
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE leases SET state = 'fulfilled', ended_at = COALESCE(ended_at, ${nowIso}) WHERE id = ${l.id}`;
+        }),
+      );
+      appendAudit(ctx.db, { at: nowIso, actor, op: "lease.fulfill", object: l.id, prior_state: fresh.state, new_state: "fulfilled", request_id: requestId, data: { pr } });
       state = "fulfilled";
       const t = taskRow(ctx, l.task);
-      if (t && isReviewKind(ctx, t.kind)) recordReviewHistory(ctx, l.holder, parseJson<number[]>(t.subject_authors, []), t.subject ?? t.id, iso(now), "lease");
+      if (t && isReviewKind(ctx, t.kind)) recordReviewHistory(ctx, l.holder, parseJson<number[]>(t.subject_authors, []), t.subject ?? t.id, nowIso, "lease");
     }
-    return { lease: l.id, pr, state, receipt_time: receipt, claim_hash: hash, closing, ...(quick ? { flags: ["quick-submission"] } : {}) };
+    return { lease: l.id, pr, state, receipt_time: receipt, claim_hash: hash, closing, ...(quick ? { flags: ["quick-submission"] } : {}), ...guardrail };
   });
 }
 
 // ---- reserve IDs ---------------------------------------------------------------------------------------
+
+/** Submissions one holder may have pointing at PR numbers GitHub has not reported yet. */
+const UNVERIFIED_LINKS_PER_HOLDER = 16;
 
 export const RESERVABLE = ["FND", "TASK", "LEAD", "PRF", "TVS", "ADP", "QST", "GRV"];
 
@@ -1333,10 +2618,24 @@ function reserveReviewId(ctx: Ctx, person: number, body: Record<string, unknown>
     const l = holderLease(ctx, person, body.lease as string);
     if (!needsReviewId(ctx.policy, l.kind)) throw new ApiError("not-eligible", "lease-kind-not-review-producing");
     if (l.state !== "active") throw new ApiError("invalid-input", `lease-${l.state}`);
-    if (get(ctx.db, "SELECT 1 AS x FROM lease_ids WHERE lease = ? AND prefix = 'REV'", l.id)) throw new ApiError("limit-reached", "one-rev-id-per-lease");
+    const hasRev = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM lease_ids WHERE lease = ${l.id} AND prefix = 'REV'`;
+        return rows.length > 0;
+      }),
+    );
+    if (hasRev) throw new ApiError("limit-reached", "one-rev-id-per-lease");
     const id = nextId(ctx, "REV");
     const now = iso(ctx.now());
-    run(ctx.db, "INSERT INTO lease_ids (id, lease, prefix, person, at) VALUES (?,?,?,?,?)", id, l.id, "REV", person, now);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO lease_ids (id, lease, prefix, person, at) VALUES (${id}, ${l.id}, 'REV', ${person}, ${now})`;
+      }),
+    );
     appendAudit(ctx.db, { at: now, actor: actorOf(person), op: "id.reserve", object: l.id, new_state: id, request_id: requestId, data: { ids: [id], prefix: "REV", lease: l.id, person } });
     return { ids: [id], lease: l.id };
   });
@@ -1357,19 +2656,35 @@ export function reserveIds(ctx: Ctx, person: number, body: Record<string, unknow
       const l = holderLease(ctx, person, body.lease);
       if (!isFindingKind(ctx, l.kind)) throw new ApiError("not-eligible", "lease-kind-not-finding-producing");
       if (l.state !== "active") throw new ApiError("invalid-input", `lease-${l.state}`);
-      const extra = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM lease_ids WHERE lease = ? AND prefix = 'FND' AND preallocated = 0", l.id)?.n ?? 0;
+      const extra = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM lease_ids WHERE lease = ${l.id} AND prefix = 'FND' AND preallocated = 0`;
+          return rows[0]?.n ?? 0;
+        }),
+      );
       if (extra + count > ctx.policy.leases.extra_fnd_ids_per_lease) throw new ApiError("limit-reached", "extra-fnd-ids-per-lease");
       leaseId = l.id;
     } else if (typeof body.lease === "string") {
-      leaseId = holderLease(ctx, person, body.lease).id;
+      const l = holderLease(ctx, person, body.lease);
+      if (l.state !== "active") throw new ApiError("invalid-input", `lease-${l.state}`);
+      leaseId = l.id;
     }
     const ids: string[] = [];
     const now = iso(ctx.now());
     for (let i = 0; i < count; i++) {
-      const id = nextId(ctx, prefix);
-      run(ctx.db, "INSERT INTO lease_ids (id, lease, prefix, person, at) VALUES (?,?,?,?,?)", id, leaseId, prefix, person, now);
-      ids.push(id);
+      ids.push(nextId(ctx, prefix));
     }
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        for (const id of ids) {
+          yield* sql`INSERT INTO lease_ids (id, lease, prefix, person, at) VALUES (${id}, ${leaseId}, ${prefix}, ${person}, ${now})`;
+        }
+      }),
+    );
     appendAudit(ctx.db, { at: now, actor: actorOf(person), op: "id.reserve", object: leaseId ?? actorOf(person), new_state: ids.join(","), request_id: requestId, data: { ids, prefix, lease: leaseId, person } });
     return { ids, lease: leaseId };
   });

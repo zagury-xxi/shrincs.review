@@ -1,9 +1,12 @@
 import type { MinisignKey } from "@shrincs/checker";
 import { loadGovernance, loadPolicy, type GovernanceRoster, type Policy, type RepoContent } from "@shrincs/checker";
+import type { Console, Layer } from "effect";
+import type { SqlClient } from "effect/sql";
 import type { Db } from "./db.ts";
 import type { GitHubClient } from "./github.ts";
 import type { IssueFiler } from "./bugreport.ts";
 import type { AutoReviewRuntime } from "./autoreview.ts";
+import type { PullReader } from "./pr-reconcile.ts";
 import type { Clock } from "./util.ts";
 
 export interface ApiConfig {
@@ -49,12 +52,16 @@ export interface Deps {
   policy?: Policy;
   /** Preloaded repository content (tests) to avoid re-reading every file on startup. */
   repo?: RepoContent | null;
+  /** Skip startup importRepo when db is already pre-seeded with `repo` (tests). */
+  skipStartupImport?: boolean;
   /** GitHub App issue filer for bug reports (broker path); absent -> manual-filing fallback. */
   issueFiler?: IssueFiler;
   /** Why issueFiler is absent: ISSUE_FILER=0 -> "disabled", no broker named -> "unconfigured" (the default). */
   issueFilerAbsence?: "disabled" | "unconfigured";
   /** Hard budget for the whole filing path in ms (tests); defaults to ISSUE_FILING_BUDGET_MS. */
   issueFilingBudgetMs?: number;
+  /** Commit SHA of the boot content checkout, so startup import never settles a release older than an already-imported sync. */
+  bootSha?: string | null;
   /** Automatic AI review (ADR 0035); absent = off (AUTO_REVIEW=0 or no AUTO_REVIEW_FUNCTION_NAME). */
   autoReview?: AutoReviewRuntime;
   /**
@@ -64,6 +71,14 @@ export interface Deps {
   autoReviewGate?: boolean;
   /** Optional shutdown signal aborted when the server begins draining so pre-write I/O unwinds before DB close. */
   shutdownSignal?: AbortSignal;
+  /** Content sync from main (ADR 0031), wired by server.ts on the API host; absent in tests and dev. */
+  contentSync?: { trigger(sha?: string): { scheduled: true; sha: string | null } };
+  /** SQL read layer for the snapshot and account routes (tests); defaults to sqliteReadLayer from sqlite-reads.ts. */
+  sqliteReadLayer?: (db: Db) => Layer.Layer<SqlClient.SqlClient>;
+  /** Read-only GitHub PR reader for reconciling and verifying orphan PRs during gate outages; absent in tests unless injected. */
+  pullReader?: PullReader;
+  /** Console for HTTP diagnostics (tests capture them); defaults to the Effect default, globalThis.console. */
+  console?: Console.Console;
 }
 
 export interface Ctx extends Deps {
@@ -71,10 +86,10 @@ export interface Ctx extends Deps {
   governance: GovernanceRoster;
   /** Last imported checkout of main (work packets embed subject files from it). */
   repo: RepoContent | null;
+  /** Process/app startup instant from the injected clock, used for uptime reporting. */
+  startedAt: Date;
   random: () => number;
   now(): Date;
-  /** Content sync from main (ADR 0031), set by server.ts on the API host; absent in tests and dev. */
-  contentSync?: { trigger(sha?: string): { scheduled: true; sha: string | null } };
 }
 
 export function makeCtx(deps: Deps): Ctx {
@@ -84,6 +99,7 @@ export function makeCtx(deps: Deps): Ctx {
     policy,
     governance: loadGovernance(deps.repoRoot),
     repo: null,
+    startedAt: deps.clock.now(),
     random: deps.random ?? Math.random,
     now: () => deps.clock.now(),
   };
@@ -94,7 +110,7 @@ export function defaultConfig(over: Partial<ApiConfig> = {}): ApiConfig {
   return {
     siteOrigin: "https://shrincs.review",
     apiBase: "https://shrincs.review/api/v1",
-    protocolVersion: "0.3.4",
+    protocolVersion: "0.3.9",
     adminHttpControls: false,
     contentRepo: "shrincsnet/shrincs.review",
     exceptionTemplate: "eligibility-exception.yml",

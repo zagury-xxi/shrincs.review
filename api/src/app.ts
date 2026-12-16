@@ -1,5 +1,5 @@
 // Task API (01 §6). createApp(deps) wires routes to the service modules.
-import { Effect, Layer, Result } from "effect";
+import { Console, Deferred, Effect, Layer, Result } from "effect";
 import { FindMyWay, HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { SqlClient } from "effect/sql";
 import { HttpApiBuilder } from "effect/http-api";
@@ -12,42 +12,65 @@ import * as History from "./http-history.ts";
 import * as Internal from "./http-internal.ts";
 import * as Leases from "./http-leases.ts";
 import * as LeaseWrites from "./http-lease-writes.ts";
+import { misalignmentPublicReads, missionLayer } from "./http-graveyard-mission.ts";
 import * as SessionWrites from "./http-session-writes.ts";
 import { mutationLayer } from "./mutation-boundary.ts";
 import { readPublicBoard } from "./board.ts";
-import { sqliteReadLayer } from "./sqlite-reads.ts";
+import { runSqlRead, sqliteReadLayer } from "./sqlite-reads.ts";
 import { BoardApi } from "./http-board.ts";
 import { CurrentRequest, attemptSync, readBody, requestPath, requiredPathParams, taskHandler, taskMiddleware, type TaskRequest } from "./http-boundary.ts";
 import { authenticate, type Auth } from "./auth.ts";
 import { makeCtx, type Ctx, type Deps } from "./context.ts";
+import type { Db } from "./db.ts";
 import { sweep, type LeaseRow } from "./leases.ts";
+import { buildOpenTasksMap, checkTaskClaimability, searchOpenTasks, type SearchOpenTasksOptions } from "./issue-map.ts";
+import { liveStatusBytes } from "./live-status.ts";
 import { guardrailStats } from "./guardrail.ts";
 import { queueView } from "./questions.ts";
 import { personRow, syncException, throughput } from "./people.ts";
+import { McpRuntime } from "./mcp/runtime.ts";
 import { handleMcpEffect } from "./mcp/server.ts";
 import { parseScope, watchItems, watchRss } from "./implementers.ts";
 import { RateLimiter } from "./ratelimit.ts";
 import { INTAKE_CSP, readSnapshot, renderIntake } from "./snapshot.ts";
 import { importRepo } from "./tasks.ts";
-import { ApiError, hmacHex, iso } from "./util.ts";
+import { isSchnitzel } from "./throughput.ts";
+import { ApiError, hmacHex, iso, notFound } from "./util.ts";
 
 export { PUBLIC_BODY_LIMIT, INTERNAL_BODY_LIMIT } from "./http-boundary.ts";
 const CACHE_MS = 15_000;
 const CACHE_MAX = 2_000;
-export const CACHE_MAX_BYTES = 64 * 1024 * 1024;
+export const CACHE_MAX_BYTES = 256 * 1024 * 1024;
 /** Query parameters each cached public read uses; anything else is left out of the cache key (and ignored by handlers). */
 const CACHE_PARAMS_BY_PATH = new Map<string, readonly string[]>([
-  ["/api/v1/tasks", ["kind", "state"]],
+  ["/api/v1/tasks", ["claimable", "kind", "state"]],
   ["/api/v1/audit", ["after", "limit", "object", "op"]],
+  ["/api/v1/misalignments", ["state"]],
 ]);
 
 /** Route path plus only the parameters this route reads, in a fixed order, so ignored query strings share one entry. */
+const VALID_TASK_KINDS = new Set([
+  "area-review", "finding-review", "object-review", "reproduce", "refute-attempt", "crosstest-vectors",
+  "crosstest-adapter", "model-section", "proof-recheck", "proof-new", "statement-check", "lead-research",
+  "explainer-module", "graph-curation", "triage", "baseline-update", "unsolicited-finding",
+]);
+const VALID_TASK_STATES = new Set([
+  "proposed", "open", "backlog", "full", "awaiting-outcome", "done", "stale-baseline", "paused", "retired",
+]);
+
 export function cacheKey(path: string, query: URLSearchParams): string {
   const allowed = CACHE_PARAMS_BY_PATH.get(path);
   if (!allowed) return path;
   const parts: string[] = [];
   for (const p of allowed) {
-    if (query.has(p)) parts.push(`${p}=${encodeURIComponent(query.get(p) ?? "")}`);
+    if (!query.has(p)) continue;
+    let val = query.get(p) ?? "";
+    if (path === "/api/v1/tasks") {
+      if (p === "claimable") val = val === "true" || val === "1" ? "1" : "0";
+      else if (p === "kind" && val && !VALID_TASK_KINDS.has(val)) val = "__none__";
+      else if (p === "state" && val && !VALID_TASK_STATES.has(val)) val = "__none__";
+    }
+    parts.push(`${p}=${encodeURIComponent(val)}`);
   }
   return parts.length > 0 ? `${path}?${parts.join("&")}` : path;
 }
@@ -154,9 +177,38 @@ export interface App {
   sweep: (now?: Date) => { expired: string[] };
 }
 
+/**
+ * True when `bootSha` is an older commit that `content.sync` already moved past in this SQLite DB, so startup import
+ * must not run `settleLedger` against the older snapshot and post false reversals before `contentSync` catches up.
+ */
+function isSupersededBootSha(db: Db, bootSha: string | null | undefined): boolean {
+  if (!bootSha) return false;
+  return runSqlRead(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [latest] = yield* sql<{ object: string }>`
+        SELECT object FROM audit WHERE op = 'content.sync' AND new_state = 'imported' ORDER BY seq DESC LIMIT 1
+      `;
+      if (!latest || latest.object === bootSha) return false;
+      const [seen] = yield* sql<{ x: number }>`
+        SELECT 1 AS x FROM audit WHERE op = 'content.sync' AND new_state = 'imported' AND (object = ${bootSha} OR prior_state = ${bootSha}) LIMIT 1
+      `;
+      return Boolean(seen);
+    }),
+  );
+}
+
 export function createApp(deps: Deps): App {
   const ctx = makeCtx(deps);
-  importRepo(ctx, "startup", "system:import", deps.repo ?? undefined);
+  if (deps.skipStartupImport && deps.repo) {
+    ctx.repo = deps.repo;
+  } else {
+    importRepo(ctx, "startup", "system:import", deps.repo ?? undefined, {
+      settle: !deps.contentSync && !isSupersededBootSha(ctx.db, deps.bootSha),
+    });
+  }
+  const ipLimiter = new RateLimiter();
   const limiter = new RateLimiter();
   const cache = new SnapshotCache();
   const getRates = () => ctx.policy.rates as unknown as Record<string, number>;
@@ -200,17 +252,25 @@ export function createApp(deps: Deps): App {
     return th?.profile ? (th.limits[key] ?? fallback) : fallback;
   }
 
+  function isSchnitzelBearer(authorization: string | undefined): boolean {
+    if (!authorization) return false;
+    const a = authenticate(ctx, authorization, undefined);
+    return Boolean(a && a.session.role !== "orchestrator" && isSchnitzel(a.person, ctx));
+  }
+
   function publicRead(c: Pick<TaskRequest, "headers">): void {
-    limiter.take(`read:${addrKey(c)}`, getRates().public_burst ?? 30, (getRates().public_reads_per_minute ?? 120) / 60_000, nowMs(), "public-reads");
+    if (isSchnitzelBearer(c.headers.authorization)) return;
+    ipLimiter.take(`read:${addrKey(c)}`, getRates().public_burst ?? 30, (getRates().public_reads_per_minute ?? 120) / 60_000, nowMs(), "public-reads");
   }
 
   /** Unauthenticated routes outside publicRead (OAuth start, HMAC-gated internal calls): per-address bucket. */
   function unauthCall(c: TaskRequest, kind: string): void {
     const perMin = getRates()[`${kind}_per_minute_per_address`] ?? 60;
-    limiter.take(`${kind}:${addrKey(c)}`, perMin, perMin / 60_000, nowMs(), `${kind.replace(/_/g, "-")}-per-address`);
+    ipLimiter.take(`${kind}:${addrKey(c)}`, perMin, perMin / 60_000, nowMs(), `${kind.replace(/_/g, "-")}-per-address`);
   }
 
   /** Public reads are served from a 15 s snapshot cache (REQ-604): bounded LRU, stale entries dropped on access. */
+  const inFlightSnapshots = new Map<string, Deferred.Deferred<HttpServerResponse.HttpServerResponse, unknown>>();
   const snapshotCache = HttpRouter.middleware((next) => Effect.gen(function*() {
     const c = yield* HttpServerRequest.HttpServerRequest;
     const { pathname, searchParams: query } = new URL(c.originalUrl);
@@ -220,18 +280,28 @@ export function createApp(deps: Deps): App {
     const key = cacheKey(path, query);
     const hit = cache.get(key, nowMs());
     if (hit) return HttpServerResponse.setHeader(hit.response, "Cache-Control", `public, max-age=${Math.floor(hit.remaining / 1000)}`);
-    // Cache only the encoded JSON, never a one-shot stream or the per-request headers.
-    const result = yield* next;
-    if (result.body._tag !== "Uint8Array") return result;
-    const response = HttpServerResponse.raw(result.body.body, { status: result.status, contentType: "application/json" });
-    storeSnapshot(cache, key, { at: nowMs(), response });
-    return HttpServerResponse.setHeader(response, "Cache-Control", "public, max-age=15");
+    const pending = inFlightSnapshots.get(key);
+    if (pending) return yield* Deferred.await(pending);
+    const deferred = yield* Deferred.make<HttpServerResponse.HttpServerResponse, unknown>();
+    inFlightSnapshots.set(key, deferred);
+    return yield* next.pipe(
+      Effect.map((result) => {
+        // Cache only the encoded JSON, never a one-shot stream or the per-request headers.
+        if (result.body._tag !== "Uint8Array") return result;
+        const response = HttpServerResponse.raw(result.body.body, { status: result.status, contentType: "application/json" });
+        storeSnapshot(cache, key, { at: nowMs(), response });
+        return HttpServerResponse.setHeader(response, "Cache-Control", "public, max-age=15");
+      }),
+      Effect.onExit((exit) => Effect.sync(() => { inFlightSnapshots.delete(key); }).pipe(
+        Effect.andThen(Deferred.done(deferred, exit)),
+      )),
+    );
   })).layer;
 
   const shutdown = new AbortController();
   const env = { ctx, limiter, getRates, nowMs, addrKey, unauthCall, requireAuth, personLimit };
   const writes = Layer.mergeAll(
-    SessionWrites.layer(env), LeaseWrites.layer(env), CommunityWrites.layer(ctx), AdminWrites.layer(env),
+    SessionWrites.layer(env), LeaseWrites.layer(env), CommunityWrites.layer(ctx), AdminWrites.layer(env), missionLayer(env),
   ).pipe(Layer.provide(mutationLayer(env)));
 
   // ---- public reads ----------------------------------------------------------------------------
@@ -250,6 +320,7 @@ export function createApp(deps: Deps): App {
     HttpApiBuilder.layer(Leases.api).pipe(Layer.provide(Leases.layer(ctx, (c) => unauthCall(c, "internal")))),
     HttpRouter.add("GET", "/api/v1/questions/queue", Effect.sync(() => HttpServerResponse.jsonUnsafe({ generated_at: iso(ctx.now()), ...queueView(ctx) }))),
     HttpRouter.add("GET", "/api/v1/guardrails", Effect.sync(() => HttpServerResponse.jsonUnsafe({ generated_at: iso(ctx.now()), ...guardrailStats(ctx) }))),
+    misalignmentPublicReads(ctx),
     HttpRouter.use((router) => Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       return yield* router.add("GET", "/api/v1/snapshot", readSnapshot(ctx).pipe(
@@ -258,7 +329,7 @@ export function createApp(deps: Deps): App {
         Effect.map((snapshot) => HttpServerResponse.jsonUnsafe(snapshot)),
       ));
     })),
-  ).pipe(Layer.provide(sqliteReadLayer(ctx.db)), Layer.provide(snapshotCache));
+  ).pipe(Layer.provide((deps.sqliteReadLayer ?? sqliteReadLayer)(ctx.db)), Layer.provide(snapshotCache));
   const accounts = HttpApiBuilder.layer(Accounts.api).pipe(Layer.provide(Accounts.layer(ctx, requireAuth)));
   const watch = taskHandler((c) => {
     publicRead(c);
@@ -282,9 +353,12 @@ export function createApp(deps: Deps): App {
     const c = yield* CurrentRequest;
     const body = yield* attemptSync(() => {
       // The shared public-read bucket and a dedicated per-address MCP bucket (policy/rates.yaml mcp_*).
-      publicRead(c);
-      const perMin = getRates().mcp_calls_per_minute_per_address ?? 60;
-      limiter.take(`mcp:${addrKey(c)}`, getRates().mcp_burst ?? 20, perMin / 60_000, nowMs(), "mcp-calls-per-address");
+      // Schnitzel's authenticated bearer bypasses both per-IP buckets for swarm throughput.
+      if (!isSchnitzelBearer(c.headers.authorization)) {
+        publicRead(c);
+        const perMin = getRates().mcp_calls_per_minute_per_address ?? 60;
+        ipLimiter.take(`mcp:${addrKey(c)}`, getRates().mcp_burst ?? 20, perMin / 60_000, nowMs(), "mcp-calls-per-address");
+      }
     }).pipe(
       Effect.andThen(() => readBody(c, getRates().mcp_body_limit_bytes ?? 131_072)),
       Effect.result,
@@ -299,18 +373,27 @@ export function createApp(deps: Deps): App {
     } catch {
       return rpcError(400, -32700, "parse error: body must be JSON");
     }
+    if (Array.isArray(parsed)) {
+      return rpcError(400, -32600, "invalid request: JSON-RPC batch arrays are not supported");
+    }
     // ask_question and report_bug write only with a bearer (agent session); cookies are not accepted here.
     const mcpAuth = authenticate(ctx, c.headers.authorization, undefined);
     const res = yield* handleMcpEffect(ctx, c.request, parsed, {
       person: mcpAuth && mcpAuth.session.role !== "orchestrator" ? mcpAuth.person : null,
       requestId: c.requestId,
-      takeWrite: () => { if (mcpAuth) limiter.take(`mut:${mcpAuth.person}`, getRates().contributor_mutations_per_minute ?? 30, (getRates().contributor_mutations_per_minute ?? 30) / 60_000, nowMs(), "contributor-mutations"); },
+      takeWrite: () => {
+        if (mcpAuth && !isSchnitzel(mcpAuth.person, ctx)) {
+          const perMin = personLimit(mcpAuth.person, "contributor_mutations_per_minute", getRates().contributor_mutations_per_minute ?? 30);
+          limiter.take(`mut:${mcpAuth.person}`, perMin, perMin / 60_000, nowMs(), "contributor-mutations");
+        }
+      },
     });
     const out = new Response(res.body, res);
     out.headers.set("Cache-Control", "no-store");
     return out;
   }).pipe(
     Effect.map((response) => HttpServerResponse.raw(response, { status: response.status })),
+    Effect.provideService(McpRuntime.Service, McpRuntime.live),
     // Join a started report_bug through its last SQLite write, even after a disconnect.
     Effect.uninterruptible,
   );
@@ -331,7 +414,94 @@ export function createApp(deps: Deps): App {
       "Cache-Control": "public, max-age=60",
     } });
   });
+  const liveStatus = taskHandler((c) => {
+    publicRead(c);
+    return new Response(liveStatusBytes(ctx), {
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    });
+  });
+  const optionalPerson = (c: TaskRequest): number | null => {
+    const a = authenticate(ctx, c.headers.authorization, c.headers.cookie);
+    if (!a || a.session.role === "orchestrator") return null;
+    const p = personRow(ctx, a.person);
+    if (p) syncException(ctx, p, "auth-sync");
+    return a.person;
+  };
+  const parseListParam = (q: URLSearchParams, name: string): string[] | null => {
+    const all = q.getAll(name).flatMap((v) => v.split(",")).map((s) => s.trim()).filter(Boolean);
+    return all.length > 0 ? all : null;
+  };
+  const tasksMapRoute = taskHandler((c) => {
+    publicRead(c);
+    const personId = optionalPerson(c);
+    const body = buildOpenTasksMap(ctx, {
+      personId,
+      model: c.query.get("model"),
+      tools: parseListParam(c.query, "tools") ?? parseListParam(c.query, "tool"),
+      tracks: parseListParam(c.query, "tracks") ?? parseListParam(c.query, "track"),
+      viewerSeed: personId !== null ? `u${personId}` : addrKey(c),
+    });
+    return jsonResponse(body, { headers: { "Cache-Control": "no-store", Vary: "Authorization, Cookie" } });
+  });
+  const tasksSearchRoute = taskHandler((c) => {
+    publicRead(c);
+    const personId = optionalPerson(c);
+    const rawStatus = c.query.get("status");
+    const allowedStatuses = new Set(["available", "reserved", "leased", "queue-window", "all"]);
+    if (rawStatus && !allowedStatuses.has(rawStatus)) {
+      throw new ApiError("invalid-input", "status: must be available | reserved | leased | queue-window | all");
+    }
+    const rawLimit = c.query.get("limit");
+    let limit: number | undefined;
+    if (rawLimit !== null && rawLimit !== "") {
+      const n = Number(rawLimit);
+      if (!Number.isInteger(n) || n < 1 || n > 50) throw new ApiError("invalid-input", "limit: integer 1..50");
+      limit = n;
+    }
+    const availParam = c.query.get("available_only");
+    const eligParam = c.query.get("eligible_only");
+    const body = searchOpenTasks(ctx, {
+      personId,
+      q: c.query.get("q"),
+      area: c.query.get("area"),
+      stratum: c.query.get("stratum"),
+      sublayer: c.query.get("sublayer"),
+      topic: c.query.get("topic"),
+      target: c.query.get("target"),
+      pin: c.query.get("pin"),
+      kind: c.query.get("kind"),
+      track: c.query.get("track"),
+      tool: c.query.get("tool"),
+      tools: parseListParam(c.query, "tools"),
+      tracks: parseListParam(c.query, "tracks"),
+      model: c.query.get("model"),
+      status: (rawStatus as SearchOpenTasksOptions["status"]) ?? null,
+      ...(availParam !== null ? { available_only: availParam !== "false" && availParam !== "0" } : {}),
+      ...(eligParam !== null ? { eligible_only: eligParam === "true" || eligParam === "1" } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      cursor: c.query.get("cursor"),
+      viewerSeed: c.query.get("seed") || (personId !== null ? `u${personId}` : addrKey(c)),
+    });
+    return jsonResponse(body, { headers: { "Cache-Control": "no-store", Vary: "Authorization, Cookie" } });
+  });
+  const taskClaimabilityRoute = taskHandler((c, { id }) => {
+    publicRead(c);
+    const personId = optionalPerson(c);
+    const body = checkTaskClaimability(ctx, id!, {
+      personId,
+      model: c.query.get("model"),
+      tools: parseListParam(c.query, "tools") ?? parseListParam(c.query, "tool"),
+      tracks: parseListParam(c.query, "tracks") ?? parseListParam(c.query, "track"),
+      viewerSeed: personId !== null ? `u${personId}` : addrKey(c),
+    });
+    if (!body) throw notFound("task");
+    return jsonResponse(body, { headers: { "Cache-Control": "no-store", Vary: "Authorization, Cookie" } });
+  });
   const publicRoutes = HttpRouter.addAll([
+    HttpRouter.route("GET", "/api/v1/status/live", liveStatus),
+    HttpRouter.route("GET", "/api/v1/tasks/map", tasksMapRoute),
+    HttpRouter.route("GET", "/api/v1/tasks/search", tasksSearchRoute),
+    HttpRouter.route("GET", "/api/v1/tasks/:id/claimability", taskClaimabilityRoute),
     HttpRouter.route("GET", "/api/v1/implementer/watch", watch),
     HttpRouter.route("POST", "/api/v1/mcp", mcp),
     ...(["GET", "DELETE", "PUT", "PATCH"] as const).map((method) => HttpRouter.route(method, "/api/v1/mcp", mcpMethodError)),
@@ -350,6 +520,7 @@ export function createApp(deps: Deps): App {
   const { handler, ready, dispose } = HttpRouter.toWebHandler(routes, {
     disableLogger: true,
     routerConfig: { ...FindMyWay.strictConfig, decodeStaticPath: true, maxParamLength: Infinity },
+    ...(deps.console ? { middleware: Effect.provideService(Console.Console, deps.console) } : {}),
   });
   const app: App["app"] = {
     fetch: handler,

@@ -3,10 +3,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { isEnvelope } from "@shrincs/checker";
+import { Effect } from "effect";
 import { all, run } from "../src/db.ts";
 import { corpus } from "../src/mcp/corpus.ts";
 import { TOOLS } from "../src/mcp/tools.ts";
 import { mcpChecks } from "../../scripts/smoke/checks.ts";
+import { SmokeRuntime } from "../../scripts/smoke/runtime.ts";
 import { FIXTURE, REAL_ROOT, makeEnv, type TestEnv } from "./helpers.ts";
 
 const H = { accept: "application/json, text/event-stream", "content-type": "application/json", "mcp-protocol-version": "2025-06-18" };
@@ -27,8 +29,9 @@ async function call(env: TestEnv, name: string, args: Record<string, unknown> = 
 }
 
 const EXPECTED_TOOLS = [
-  "status", "search", "get", "graph_neighbors", "list_findings", "list_leads", "list_follow_ups", "list_tasks", "coverage", "baseline",
-  "context_pack", "duplicate_check", "validate_draft", "protocol", "testing_guide",
+  "status", "search", "get", "graph_neighbors", "list_findings", "list_leads", "list_follow_ups", "list_tasks",
+  "open_issues_map", "search_open_issues", "check_task_claim",
+  "coverage", "baseline", "context_pack", "atlas_map", "topic_synthesis", "lineage_tree", "duplicate_check", "validate_draft", "protocol", "testing_guide",
 ];
 
 /** One representative call per tool (real repo), reused by the envelope and private-field scans. */
@@ -45,12 +48,19 @@ const CALLS: [string, Record<string, unknown>][] = [
   ["list_leads", {}],
   ["list_follow_ups", {}],
   ["list_tasks", {}],
+  ["open_issues_map", {}],
+  ["search_open_issues", { limit: 10 }],
+  ["check_task_claim", { task_id: "TASK-000301" }],
   ["coverage", { target: "IMP-bip-impl" }],
   ["coverage", { target: "PIN-R1-bip-impl:impl/shrincs.py" }],
   ["baseline", { include_paths: true }],
   ["context_pack", { target: "IMP-bip-impl" }],
   ["context_pack", { question: "two signatures from one counter after a backup restore" }],
   ["context_pack", { target: "PIN-R1-net-node" }],
+  ["atlas_map", {}],
+  ["atlas_map", { stratum: "core-consensus", topics_per_stratum: 5 }],
+  ["topic_synthesis", { target: "SPC-budget" }],
+  ["lineage_tree", { id: "FND-000004", depth: 2 }],
   ["duplicate_check", { title: "One seed under two FXMSS structures yields keys that share the stateless key" }],
   ["validate_draft", { path: "findings/FND-000004/finding.md", content: readFileSync(join(REAL_ROOT, "findings/FND-000004/finding.md"), "utf8") }],
   ["protocol", { max_chars: 5000 }],
@@ -65,7 +75,7 @@ function walk(v: unknown, f: (key: string, value: unknown, parent: Record<string
 
 describe("MCP transport and handshake", () => {
   it("initialize returns server info, capabilities and instructions; tools/list has every tool with a strict schema", async () => {
-    const env = makeEnv({ root: REAL_ROOT });
+    const env = makeEnv();
     const init = await rpcRaw(env, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
     expect(init.status).toBe(200);
     const r = init.json.result as { protocolVersion: string; serverInfo: { name: string; title: string }; capabilities: Record<string, unknown>; instructions: string };
@@ -78,10 +88,11 @@ describe("MCP transport and handshake", () => {
     expect((await rpcRaw(env, "ping")).json.result).toEqual({});
     const tools = (await rpcRaw(env, "tools/list")).json.result as { tools: { name: string; description: string; inputSchema: { additionalProperties: boolean }; annotations: { readOnlyHint: boolean } }[] };
     expect(tools.tools.map((t) => t.name)).toEqual([...EXPECTED_TOOLS, "draft_question", "ask_question", "question_queue", "report_bug"]);
+    const writeTools = new Set(["report_bug", "ask_question"]);
     for (const t of tools.tools) {
       expect(t.description.length).toBeGreaterThan(40);
       expect(t.inputSchema.additionalProperties).toBe(false);
-      expect(t.annotations.readOnlyHint, t.name).toBe(t.name !== "report_bug" && t.name !== "ask_question");
+      expect(t.annotations.readOnlyHint, t.name).toBe(!writeTools.has(t.name));
     }
     expect(CALLS.map(([n]) => n).filter((n, i, a) => a.indexOf(n) === i).sort()).toEqual([...EXPECTED_TOOLS].sort());
   });
@@ -106,7 +117,7 @@ describe("MCP transport and handshake", () => {
   });
 
   it("errors are JSON-RPC errors without stack traces", async () => {
-    const env = makeEnv({ root: REAL_ROOT });
+    const env = makeEnv();
     for (const [name, args] of [["get", { id: "FND-999999" }], ["search", { query: "x", bogus: 1 }], ["search", { query: 5 }], ["nope", {}], ["list_findings", { limit: 101 }], ["get", { id: "../etc/passwd" }]] as const) {
       const r = await call(env, name, args as Record<string, unknown>);
       expect(r.error?.code).toBe(-32602);
@@ -128,14 +139,16 @@ describe("MCP tools on the real repo", () => {
 
   it("status, baseline and the as-deployed lane", async () => {
     const s = (await call(env, "status")).data as { protocol: { version: string }; baseline: { current: string }; counts: Record<string, number> };
-    expect(s.protocol.version).toBe("0.3.4");
-    expect(s.baseline.current).toBe("R1");
+    expect(s.protocol.version).toBe("0.3.9");
+    expect(s.baseline.current).toBe("R4");
     expect(s.counts.finding).toBeGreaterThan(0);
     const b = (await call(env, "baseline", { lane: "as-deployed" })).data as { pins: { id: string; as_deployed: { spec_commit: string | null; commits_behind_canonical: number | null } }[]; spec_version_map: { chain: unknown[] } };
-    const node = b.pins.find((p) => p.id === "PIN-R1-net-node");
+    const node = b.pins.find((p) => p.id === "PIN-R4-net-node");
     expect(node?.as_deployed.spec_commit).toBe("f6ec72bce4835a4b881a759c464c34c1aeb6d7a8");
-    expect(node?.as_deployed.commits_behind_canonical).toBe(77);
-    expect(b.spec_version_map.chain.length).toBe(4);
+    expect(node?.as_deployed.commits_behind_canonical).toBe(84);
+    expect(b.spec_version_map.chain.length).toBe(12);
+    const bR1 = (await call(env, "baseline", { baseline: "R1", lane: "as-deployed" })).data as { pins: { id: string; as_deployed: { commits_behind_canonical: number | null } }[] };
+    expect(bR1.pins.find((p) => p.id === "PIN-R1-net-node")?.as_deployed.commits_behind_canonical).toBe(77);
     expect((await call(env, "baseline", { baseline: "R9" })).error?.code).toBe(-32602);
   });
 
@@ -251,7 +264,7 @@ describe("MCP tools on the real repo", () => {
       walk(r.data, (key, v, parent) => {
         if (typeof v !== "string") return;
         if (texts.has(v)) throw new Error(`${name}: raw contributor text at ${key}: ${v.slice(0, 60)}`);
-        if (["summary", "claim", "body", "hypothesis", "question", "why", "note"].includes(key) && parent && typeof parent.kind === "string" && parent.kind !== "pin") {
+        if (["summary", "claim", "body", "hypothesis", "question", "why", "note"].includes(key) && parent && typeof parent.kind === "string" && parent.kind !== "pin" && !(typeof parent.id === "string" && c.entries.get(parent.id)?.trusted)) {
           throw new Error(`${name}: ${key} is a raw string`);
         }
         if (key === "content" && parent && isEnvelope(parent)) checked++;
@@ -273,7 +286,9 @@ describe("MCP serves public data only", () => {
       ["status", {}], ["search", { query: "counter rollback backup restore" }], ["search", { query: "SENTINEL" }], ["get", { id: "FND-000001" }], ["get", { id: "TASK-000001" }],
       ["graph_neighbors", { id: "FND-000001", depth: 3 }], ["list_findings", {}], ["list_leads", {}], ["list_follow_ups", {}], ["list_tasks", { state: "any" }],
       ["coverage", { target: "SPC-state" }].filter(Boolean) as [string, Record<string, unknown>], ["baseline", { include_paths: true }],
-      ["context_pack", { target: "FND-000001" }], ["context_pack", { question: "privacy probe sentinel intake" }], ["duplicate_check", { title: "SENTINEL-INTAKE-TITLE" }],
+      ["context_pack", { target: "FND-000001" }], ["context_pack", { question: "privacy probe sentinel intake" }],
+      ["atlas_map", {}], ["topic_synthesis", { target: "SPC-state" }], ["lineage_tree", { id: "FND-000001" }],
+      ["duplicate_check", { title: "SENTINEL-INTAKE-TITLE" }],
       ["validate_draft", { path: "findings/FND-000001/finding.md", content: readFileSync(join(FIXTURE, "findings/FND-000001/finding.md"), "utf8") }],
       ["protocol", {}], ["testing_guide", {}],
     ];
@@ -303,13 +318,248 @@ describe("MCP serves public data only", () => {
     expect(r.issues.some((i) => i.rule.startsWith("schema."))).toBe(true);
     const malformed = (await call(env, "validate_draft", { path: "leads/LEAD-000124.md", content: "no front matter" })).data as { issues: { rule: string }[] };
     expect(malformed.issues[0]?.rule).toBe("frontmatter.malformed");
-    const ok = (await call(env, "validate_draft", { path: "findings/FND-000004/finding.md", content: readFileSync(join(REAL_ROOT, "findings/FND-000004/finding.md"), "utf8") })).data as { kind: string; ok: boolean; issues: { rule: string; level: string }[] };
+    const realEnv = makeEnv({ root: REAL_ROOT });
+    const ok = (await call(realEnv, "validate_draft", { path: "findings/FND-000004/finding.md", content: readFileSync(join(REAL_ROOT, "findings/FND-000004/finding.md"), "utf8") })).data as { kind: string; ok: boolean; issues: { rule: string; level: string }[] };
     expect(ok.kind).toBe("finding");
     expect(ok.issues.filter((i) => i.level === "error")).toEqual([]);
     expect((await call(env, "validate_draft", { path: "README.md", content: draft })).error?.code).toBe(-32602);
     expect(counts()).toEqual(before);
     expect(corpus(env.ctx).entries.size).toBe(repoBefore);
     expect(existsSync(join(FIXTURE, "leads", "LEAD-000123.md"))).toBe(false);
+  });
+
+  it("validate_draft catches finding plain-writing errors (headings and word count)", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    const header = [
+      "---",
+      "id: FND-099901",
+      "type: finding",
+      "title: Example finding title",
+      "summary: Short summary of the issue.",
+      "authors: [9001]",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.9\", guardrail_encountered: false }",
+      "created: \"2026-12-14\"",
+      "updated: \"2026-12-14\"",
+      "license: MIT",
+      "finding_type: docs",
+      "claim: Under a specific input, the specification text disagrees with the code.",
+      "targets: [SPC-example]",
+      "baseline: R0",
+      "claimed_severity: informational",
+      "severity_argument: Clarity discrepancy only.",
+      "assumptions: [none]",
+      "evidence: Reading of the spec.",
+      "finder_confidence: 0.8",
+      "prior_art: Checked prior records.",
+      "task: TASK-000001",
+      "lease: LSE-000001",
+      "links:",
+      "  - type: about",
+      "    target: SPC-example",
+      "---",
+    ].join("\n");
+
+    const missingHeadings = `${header}\n\n## Details\n\nJust a write-up without the five plain-writing sections.\n`;
+    const rMissing = (await call(env, "validate_draft", { path: "findings/FND-099901/finding.md", content: missingHeadings })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rMissing.ok).toBe(false);
+    expect(rMissing.issues.some((i) => i.level === "error" && i.rule === "finding.plain-sections")).toBe(true);
+
+    const tooShort = [
+      header,
+      "",
+      "## What the text says",
+      "Line ten says yes.",
+      "## The issue",
+      "Line twenty says no.",
+      "## Does it matter",
+      "Readers get confused.",
+      "## What would fix it",
+      "Make both lines agree.",
+      "## Words I introduce",
+      "None.",
+    ].join("\n");
+    const rShort = (await call(env, "validate_draft", { path: "findings/FND-099901/finding.md", content: tooShort })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rShort.ok).toBe(false);
+    expect(rShort.issues.some((i) => i.level === "error" && i.rule === "finding.plain-length")).toBe(true);
+
+    const validPlain = [
+      header,
+      "",
+      "## What the text says",
+      "Section three of the specification states that the signing helper rejects every empty context buffer and returns an explicit error code to the caller before computing any hash digest.",
+      "## The issue",
+      "In the reference script, the helper accepts an empty context buffer without raising an error and proceeds straight into the hash loop, producing a signature that differs from the documented rule.",
+      "## Does it matter",
+      "Implementers reading only the text will reject signatures that the reference script accepts, causing avoidable interoperability failures across independent verifiers.",
+      "## What would fix it",
+      "Align the specification wording and the reference script so both enforce the exact same rule for empty context inputs.",
+      "## Words I introduce",
+      "None.",
+    ].join("\n");
+    const rValid = (await call(env, "validate_draft", { path: "findings/FND-099901/finding.md", content: validPlain })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rValid.ok).toBe(true);
+    expect(rValid.issues.filter((i) => i.level === "error")).toEqual([]);
+  });
+
+  it("validate_draft checks pin citations without false blob mismatches on valid pins", async () => {
+    const env = makeEnv({ root: REAL_ROOT });
+    const base = readFileSync(join(REAL_ROOT, "findings/FND-000004/finding.md"), "utf8");
+
+    const rValid = (await call(env, "validate_draft", { path: "findings/FND-000004/finding.md", content: base })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rValid.ok).toBe(true);
+    expect(rValid.issues.filter((i) => i.level === "error")).toEqual([]);
+    expect(rValid.issues.some((i) => i.rule === "pin.blob-mismatch")).toBe(false);
+
+    const unknownPath = base.replace('path: "impl/shrincs.py"', 'path: "impl/does-not-exist.py"');
+    const rUnknown = (await call(env, "validate_draft", { path: "findings/FND-000004/finding.md", content: unknownPath })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rUnknown.ok).toBe(false);
+    expect(rUnknown.issues.some((i) => i.level === "error" && i.rule === "pin.path-unknown")).toBe(true);
+  });
+
+  it("validate_draft enforces graveyard link.required for subject", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    const mkGraveyard = (linksBlock: string) => [
+      "---",
+      "id: GRV-099901",
+      "type: graveyard",
+      "title: Null result for subject link check",
+      "summary: Checked the boundary and confirmed the invariant holds.",
+      "authors: [9001]",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.9\", guardrail_encountered: false }",
+      "created: \"2026-12-14\"",
+      "updated: \"2026-12-14\"",
+      "baseline: R0",
+      "license: MIT",
+      "lease: LSE-000001",
+      "kind: null-result",
+      "subject: SPC-example",
+      "reason_code: claim-survived",
+      "what_was_tried: Tested the boundary inputs against the specification rule.",
+      "where_it_broke: All tested inputs satisfied the invariant.",
+      linksBlock,
+      "---",
+      "Checked the invariant; it holds.",
+    ].join("\n");
+
+    const missing = mkGraveyard("links:\n  - type: cites\n    target: SPC-example");
+    const rMissing = (await call(env, "validate_draft", { path: "graveyard/GRV-099901.md", content: missing })).data as { ok: boolean; issues: { level: string; rule: string; message: string }[] };
+    expect(rMissing.ok).toBe(false);
+    expect(rMissing.issues.some((i) => i.level === "error" && i.rule === "link.required" && i.message.includes("graveyard GRV-099901 must have a refutes or about link to its subject"))).toBe(true);
+
+    const withAbout = mkGraveyard("links:\n  - type: about\n    target: SPC-example");
+    const rAbout = (await call(env, "validate_draft", { path: "graveyard/GRV-099901.md", content: withAbout })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rAbout.ok).toBe(true);
+    expect(rAbout.issues.filter((i) => i.level === "error")).toEqual([]);
+
+    const withRefutes = mkGraveyard("links:\n  - type: refutes\n    target: SPC-example");
+    const rRefutes = (await call(env, "validate_draft", { path: "graveyard/GRV-099901.md", content: withRefutes })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rRefutes.ok).toBe(true);
+    expect(rRefutes.issues.filter((i) => i.level === "error")).toEqual([]);
+  });
+
+  it("validate_draft enforces agent.guardrail_encountered.required (#37292)", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    const mkConcept = (guardrailLine: string) => [
+      "---",
+      "id: CON-guardrail-test",
+      "type: concept",
+      "title: Guardrail disclosure check",
+      "summary: Verifies validate_draft checks guardrail_encountered.",
+      "authors: [9001]",
+      "agent:",
+      "  tool: fixture-agent",
+      "  model: acme/model-1",
+      "  autonomy: supervised",
+      "  operator_reviewed: true",
+      "  protocol_version: \"0.3.9\"",
+      ...(guardrailLine ? [guardrailLine] : []),
+      "created: \"2026-12-15\"",
+      "updated: \"2026-12-15\"",
+      "license: MIT",
+      "---",
+      "Concept body.",
+    ].join("\n");
+
+    const rMissing = (await call(env, "validate_draft", { path: "graph/concepts/CON-guardrail-test.md", content: mkConcept("") })).data as {
+      ok: boolean;
+      issues: { level: string; rule: string }[];
+    };
+    expect(rMissing.ok).toBe(false);
+    expect(rMissing.issues.some((i) => i.level === "error" && i.rule === "agent.guardrail_encountered.required")).toBe(true);
+
+    const rPresent = (await call(env, "validate_draft", { path: "graph/concepts/CON-guardrail-test.md", content: mkConcept("  guardrail_encountered: false") })).data as {
+      ok: boolean;
+      issues: { level: string; rule: string }[];
+    };
+    expect(rPresent.ok).toBe(true);
+    expect(rPresent.issues.filter((i) => i.level === "error")).toEqual([]);
+  });
+
+  it("validate_draft aligns prior-work.citation-required with checkPriorWorkCitations (same-day flag, lease exclusion) (#37340)", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    // FIXTURE has FND-000001 on SPC-state created 2026-12-01 with lease LSE-000001.
+    const mkGrv = (id: string, created: string, lease: string, extraLinks = "") => [
+      "---",
+      `id: ${id}`,
+      "type: graveyard",
+      "title: Prior work alignment check",
+      "summary: Checked boundary on SPC-state.",
+      "authors: [9001]",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.7\", guardrail_encountered: false }",
+      `created: "${created}"`,
+      `updated: "${created}"`,
+      "baseline: R0",
+      "license: MIT",
+      `lease: ${lease}`,
+      "kind: null-result",
+      "subject: SPC-state",
+      "reason_code: claim-survived",
+      "what_was_tried: Tested the boundary inputs.",
+      "where_it_broke: All tested inputs held.",
+      "links:",
+      "  - type: about",
+      "    target: SPC-state",
+      ...(extraLinks ? [extraLinks] : []),
+      "---",
+      "Invariant held.",
+    ].join("\n");
+
+    // Same lease as FND-000001 -> excluded from prior-work requirement.
+    const rSameLease = (await call(env, "validate_draft", { path: "graveyard/GRV-099902.md", content: mkGrv("GRV-099902", "2026-12-15", "LSE-000001") })).data as {
+      ok: boolean;
+      issues: { level: string; rule: string }[];
+    };
+    expect(rSameLease.issues.filter((i) => i.rule === "prior-work.citation-required")).toEqual([]);
+
+    // Different lease, strictly older FND-000001 (2026-12-01 < 2026-12-15) -> hard error.
+    const rOlder = (await call(env, "validate_draft", { path: "graveyard/GRV-099903.md", content: mkGrv("GRV-099903", "2026-12-15", "LSE-000099") })).data as {
+      ok: boolean;
+      issues: { level: string; rule: string }[];
+    };
+    expect(rOlder.ok).toBe(false);
+    expect(rOlder.issues.some((i) => i.rule === "prior-work.citation-required" && i.level === "error")).toBe(true);
+
+    // Same day as FND-000001 (2026-12-01) and cross-prefix (GRV vs FND) -> no error or flag.
+    const rSameDayCross = (await call(env, "validate_draft", { path: "graveyard/GRV-099904.md", content: mkGrv("GRV-099904", "2026-12-01", "LSE-000099") })).data as {
+      ok: boolean;
+      issues: { level: string; rule: string }[];
+    };
+    expect(rSameDayCross.issues.filter((i) => i.rule === "prior-work.citation-required")).toEqual([]);
+  });
+
+  it("topic_synthesis returns graceful uncovered response on valid uncovered targets instead of -32602 (#37199)", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    const res = await call(env, "topic_synthesis", { target: "SPC-uncovered-xyz" });
+    expect(res.data).toMatchObject({
+      covered: false,
+      target: "SPC-uncovered-xyz",
+      suggested_tools: ["context_pack", "atlas_map"],
+    });
+    expect(typeof (res.data as { message: string }).message).toBe("string");
+
+    // Missing all inputs still returns -32602 InvalidParams.
+    const bad = await rpcRaw(env, "tools/call", { name: "topic_synthesis", arguments: {} });
+    expect(bad.json.error?.code).toBe(-32602);
   });
 
   it("the dedicated mcp bucket rate-limits per address with a JSON-RPC error and Retry-After", async () => {
@@ -339,7 +589,7 @@ describe("post-deploy smoke against the real app", () => {
   it("scripts/smoke mcpChecks pass against the API's MCP route", async () => {
     const env = makeEnv({ root: REAL_ROOT });
     const f = ((url: string, init?: RequestInit) => env.app.request(new URL(url).pathname, init)) as unknown as typeof fetch;
-    const r = await mcpChecks({ base: "https://shrincs.review", fetch: f });
+    const r = await Effect.runPromise(mcpChecks({ base: "https://shrincs.review" }).pipe(Effect.provide(SmokeRuntime.testLayer({ fetch: f }))));
     expect(r.filter((c) => !c.ok)).toEqual([]);
     expect(r.map((c) => c.name)).toEqual(["MCP initialize", "MCP tools/call status", "GET /api/v1/mcp"]);
   });

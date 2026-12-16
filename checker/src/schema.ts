@@ -5,10 +5,10 @@ import {
   anyOf, array, bool, checkControlChars, checkFields, date, int, line, literal, maxLen, object, oneOf, opt, pattern, prob, record, req, str,
   type FieldSpec, type V, type VCtx,
 } from "./fields.ts";
-import { COV_ID, EXP_ID, HEX_OID, PIN_ID, PIN_KEY_SRC, SLUG_ID, isUrl, seqId } from "./ids.ts";
+import { COV_ID, DIG_ID, EXP_ID, HEX_OID, PIN_ID, PIN_KEY_SRC, SLUG_ID, TOP_ID, isUrl, seqId } from "./ids.ts";
 import { err, flag, type Issue } from "./issues.ts";
 import {
-  AUTONOMY, MAX_SUBAGENTS, type DecisionFrontMatter, FINDING_TYPES, GRAVEYARD_KINDS, GRAVEYARD_REASONS, REPRODUCTION, SEVERITIES, SKILL_TRACKS, TASK_KINDS, TIERS,
+  AUTONOMY, MAX_SUBAGENTS, type DecisionFrontMatter, FINDING_TYPES, GRAVEYARD_KINDS, GRAVEYARD_REASONS, REPRODUCTION, SEVERITIES, SKILL_TRACKS, STRATA, TASK_KINDS, TIERS,
   VERDICTS, type NodeType, type RecordFile,
 } from "./model.ts";
 
@@ -16,7 +16,7 @@ import {
 export type RecordKind =
   | "finding" | "review" | "decision" | "withdrawal" | "task" | "lead" | "graveyard" | "baseline-pin"
   | "concept" | "spec-section" | "code-location" | "implementation" | "question" | "explainer" | "proof"
-  | "test-vector-set" | "adapter" | "coverage" | "person";
+  | "test-vector-set" | "adapter" | "coverage" | "web-digest" | "web-topic" | "person";
 
 const SEVERITY = oneOf(SEVERITIES);
 const BASELINE = pattern(/^R\d+$/, "a baseline ID such as R0");
@@ -35,6 +35,7 @@ export const SUBAGENT = object(
     model: req(maxLen(100)),
     tool: opt(maxLen(100)),
     role: opt(maxLen(100)),
+    guardrail_encountered: opt(bool),
   },
   { closed: true },
 );
@@ -47,6 +48,8 @@ export const AGENT = object(
     operator_reviewed: req(bool),
     protocol_version: req(str),
     subagents: opt(array(SUBAGENT, { max: MAX_SUBAGENTS })),
+    guardrail_encountered: opt(bool),
+    guardrail_note: opt(maxLen(500)),
   },
   { closed: true },
 );
@@ -169,6 +172,7 @@ const REVIEW: Record<string, FieldSpec> = {
   subject: req(TARGET_ID),
   subject_blob_sha: req(HEX),
   review_round: req(int(1)),
+  task: opt(ids("TASK")),
   lease: req(ids("LSE")),
   verdict: req(oneOf(VERDICTS)),
   duplicate_of: opt(ids("FND")),
@@ -267,6 +271,8 @@ const GRAVEYARD: Record<string, FieldSpec> = {
   where_it_broke: req(str),
   reusable_parts: opt(str),
   lease: opt(ids("LSE")),
+  task: opt(ids("TASK")),
+  promoted_to_finding: opt(ids("FND")),
   ...FOLLOW_UPS,
 };
 
@@ -373,6 +379,45 @@ const COVERAGE: Record<string, FieldSpec> = {
   ...FOLLOW_UPS,
 };
 
+const WEB_RECORD_INPUT = object(
+  {
+    id: req(TARGET_ID),
+    sha256: req(pattern(/^[0-9a-f]{64}$/, "a 64-hex SHA-256 digest")),
+    state: req(line),
+    severity: opt(SEVERITY),
+  },
+  { closed: true },
+);
+
+const THEME_SLUG = pattern(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, "a lowercase kebab-case theme slug");
+
+const WEB_DIGEST: Record<string, FieldSpec> = {
+  ...common("web-digest", pattern(DIG_ID, "DIG-<6+ digits or slug>"), false, PIN_REF_LOOSE),
+  stratum: req(oneOf(STRATA)),
+  targets: req(array(TARGET_ID, { min: 1 })),
+  themes: req(array(THEME_SLUG, { min: 1, max: 12 })),
+  inputs_merkle_root: req(pattern(/^[0-9a-f]{64}$/, "a 64-hex SHA-256 Merkle digest")),
+  records: req(array(WEB_RECORD_INPUT, { min: 1, max: 100 })),
+  cross_stratum_refs: opt(array(TARGET_ID)),
+  lease: opt(ids("LSE")),
+  task: opt(ids("TASK")),
+  ...FOLLOW_UPS,
+};
+
+const WEB_TOPIC: Record<string, FieldSpec> = {
+  ...common("web-topic", pattern(TOP_ID, "TOP-<slug>"), false, PIN_REF_LOOSE),
+  stratum: req(oneOf(STRATA)),
+  targets: req(array(TARGET_ID, { min: 1 })),
+  themes: req(array(THEME_SLUG, { min: 1, max: 16 })),
+  inputs_merkle_root: req(pattern(/^[0-9a-f]{64}$/, "a 64-hex SHA-256 Merkle digest")),
+  digests: opt(array(WEB_RECORD_INPUT, { min: 1, max: 100 })),
+  records: req(array(WEB_RECORD_INPUT, { min: 1, max: 500 })),
+  cross_stratum_refs: opt(array(TARGET_ID)),
+  lease: opt(ids("LSE")),
+  task: opt(ids("TASK")),
+  ...FOLLOW_UPS,
+};
+
 const PERSON: Record<string, FieldSpec> = {
   id: req(pattern(/^u\d+$/, "u<numeric id>")),
   login: req(pattern(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/, "a GitHub login")),
@@ -399,6 +444,8 @@ const SCHEMAS: Record<RecordKind, Record<string, FieldSpec>> = {
   "test-vector-set": VECTORS,
   adapter: ADAPTER,
   coverage: COVERAGE,
+  "web-digest": WEB_DIGEST,
+  "web-topic": WEB_TOPIC,
   person: PERSON,
 };
 
@@ -408,7 +455,7 @@ export function schemaFor(kind: RecordKind): Record<string, FieldSpec> {
 
 const PREFIX_KIND: Record<string, RecordKind> = {
   CON: "concept", SPC: "spec-section", COD: "code-location", IMP: "implementation", QST: "question",
-  EXP: "explainer", PRF: "proof", TVS: "test-vector-set", ADP: "adapter",
+  EXP: "explainer", PRF: "proof", TVS: "test-vector-set", ADP: "adapter", DIG: "web-digest", TOP: "web-topic",
 };
 
 /** Record kind for a curated/deliverable node file, from its file name. */
@@ -461,6 +508,15 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
   if (Array.isArray(d.pins) && d.pins.length > 0 && d.baseline === undefined) {
     out.push(err(path, "schema.required", "baseline: is required when pins are present (§11.2)"));
   }
+  const ag = d.agent && typeof d.agent === "object" && !Array.isArray(d.agent) ? (d.agent as Record<string, unknown>) : undefined;
+  if (ag?.guardrail_encountered === true) {
+    const note = typeof ag.guardrail_note === "string" ? ag.guardrail_note.trim() : "";
+    if (!note || note.toLowerCase() === "none") {
+      out.push(err(path, "agent.guardrail_note.required", "agent.guardrail_note must describe what guardrail or restriction was encountered when guardrail_encountered is true"));
+    } else {
+      out.push(flag(path, "agent.guardrail-encountered", "agent reported encountering a cyber/safety guardrail during this work"));
+    }
+  }
   if (kind === "finding") {
     const sev = d.claimed_severity;
     if (typeof sev === "string" && sev !== "informational" && (typeof d.severity_argument !== "string" || !d.severity_argument.trim())) {
@@ -471,7 +527,11 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
     if (shares && typeof shares === "object") {
       const total = Object.values(shares).reduce((a, b) => a + (typeof b === "number" ? b : 0), 0);
       if (Math.abs(total - 1) > 1e-9) out.push(err(path, "finding.shares-sum", "co_finder_shares: shares must sum to 1 (REQ-907)"));
-      for (const k of Object.keys(shares)) if (!authors.includes(Number(k))) out.push(err(path, "finding.shares-author", `co_finder_shares.${k}: is not one of the authors`));
+      for (const k of Object.keys(shares)) {
+        if (!/^[1-9]\d*$/.test(k) || String(Number(k)) !== k || !authors.includes(Number(k))) {
+          out.push(err(path, "finding.shares-author", `co_finder_shares.${k}: is not one of the authors`));
+        }
+      }
     }
   }
   if (kind === "review") {

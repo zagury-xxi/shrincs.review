@@ -3,12 +3,14 @@
 // no cooldown, no slot penalty, the same task is not offered to them again, and the release is paid like a null
 // result within a small daily cap. How often each model stops on each kind of task is public, so a contributor can
 // see where their model is productive before they claim anything.
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
 import type { GuardrailHeldTask, GuardrailRow, GuardrailStats } from "../../checker/src/snapshot.ts";
 import type { AgentDeclaration } from "../../checker/src/model.ts";
 import type { Ctx } from "./context.ts";
-import { all, get } from "./db.ts";
 import type { LeaseRow } from "./leases.ts";
 import { postLedger } from "./ops.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { GUARDRAIL_REASON, iso, parseJson } from "./util.ts";
 
 export { GUARDRAIL_REASON };
@@ -55,22 +57,90 @@ export function heldFromAgent(ctx: Ctx, agent: Pick<AgentDeclaration, "model" | 
   return [agent.model, ...(agent.subagents ?? []).map((s) => s.model)].some((m) => typeof m === "string" && re.test(m));
 }
 
-const HELD_SQL = `SELECT task FROM leases WHERE state = 'released' AND release_reason = ? GROUP BY task HAVING COUNT(DISTINCT holder) >= ?`;
+interface GuardrailReleaseHolderRow {
+  task: string;
+  holder: number;
+  agent: string | null;
+  probation_started: string | null;
+  suspended_reason: string | null;
+}
+
+function releaseQualifiesForHold(pol: GuardrailPolicy, r: GuardrailReleaseHolderRow): boolean {
+  if (r.probation_started || r.suspended_reason) return false;
+  if (!pol.heldFrom) return true;
+  const parsed = parseJson<Pick<AgentDeclaration, "model" | "subagents"> | null>(r.agent, null);
+  if (!parsed) return false;
+  return [parsed.model, ...(parsed.subagents ?? []).map((s) => s?.model)].some(
+    (m) => typeof m === "string" && pol.heldFrom!.test(m),
+  );
+}
 
 /**
- * Tasks on hold: at least `hold_after_releases` different people released them with reason `guardrail`. A held task
- * stays open, but it is not issued to an agent `heldFromAgent` matches, by next-task or by name. One query.
+ * Tasks on hold: at least `hold_after_releases` distinct non-probation/non-suspended holders whose declared agent
+ * actually matches `heldFrom` released them with reason `guardrail`, plus all `#misalignment` 5-agent verification
+ * tasks (which are pre-held from guardrailed models from creation so only open-weight models and Gemini verify them).
  */
 export function guardrailHeldTaskIds(ctx: Ctx): Set<string> {
-  const n = guardrailPolicy(ctx).hold_after_releases;
-  if (n <= 0) return new Set();
-  return new Set(all<{ task: string }>(ctx.db, HELD_SQL, GUARDRAIL_REASON, n).map((r) => r.task));
+  const pol = guardrailPolicy(ctx);
+  if (!pol.heldFrom && pol.hold_after_releases <= 0) return new Set();
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const out = new Set<string>();
+      if (pol.heldFrom) {
+        const misalignmentRows = yield* sql<{ task: string }>`SELECT id AS task FROM tasks WHERE synthetic = 1 AND subject LIKE '%#misalignment'`;
+        for (const r of misalignmentRows) out.add(r.task);
+      }
+      if (pol.hold_after_releases > 0) {
+        const releaseRows = yield* sql<GuardrailReleaseHolderRow>`
+          SELECT l.task, l.holder, l.agent, p.probation_started, p.suspended_reason
+          FROM leases l
+          LEFT JOIN people p ON p.id = l.holder
+          WHERE l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON}`;
+        const byTask = new Map<string, Set<number>>();
+        for (const r of releaseRows) {
+          if (!releaseQualifiesForHold(pol, r)) continue;
+          let holders = byTask.get(r.task);
+          if (!holders) {
+            holders = new Set();
+            byTask.set(r.task, holders);
+          }
+          holders.add(r.holder);
+        }
+        for (const [taskId, holders] of byTask) {
+          if (holders.size >= pol.hold_after_releases) out.add(taskId);
+        }
+      }
+      return out;
+    }),
+  );
 }
 
 export function isGuardrailHeld(ctx: Ctx, task: string): boolean {
-  const n = guardrailPolicy(ctx).hold_after_releases;
-  if (n <= 0) return false;
-  return (get<{ n: number }>(ctx.db, "SELECT COUNT(DISTINCT holder) AS n FROM leases WHERE task = ? AND state = 'released' AND release_reason = ?", task, GUARDRAIL_REASON)?.n ?? 0) >= n;
+  const pol = guardrailPolicy(ctx);
+  if (!pol.heldFrom && pol.hold_after_releases <= 0) return false;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      if (pol.heldFrom) {
+        const misalignment = yield* sql<{ x: number }>`SELECT 1 AS x FROM tasks WHERE id = ${task} AND synthetic = 1 AND subject LIKE '%#misalignment'`;
+        if (misalignment.length > 0) return true;
+      }
+      if (pol.hold_after_releases <= 0) return false;
+      const releaseRows = yield* sql<GuardrailReleaseHolderRow>`
+        SELECT l.task, l.holder, l.agent, p.probation_started, p.suspended_reason
+        FROM leases l
+        LEFT JOIN people p ON p.id = l.holder
+        WHERE l.task = ${task} AND l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON}`;
+      const holders = new Set<number>();
+      for (const r of releaseRows) {
+        if (releaseQualifiesForHold(pol, r)) holders.add(r.holder);
+      }
+      return holders.size >= pol.hold_after_releases;
+    }),
+  );
 }
 
 /**
@@ -80,28 +150,60 @@ export function isGuardrailHeld(ctx: Ctx, task: string): boolean {
 export function guardrailHeldTasks(ctx: Ctx): GuardrailHeldTask[] {
   const held = guardrailHeldTaskIds(ctx);
   if (!held.size) return [];
-  const byTask = new Map<string, GuardrailHeldTask>();
-  const people = new Map<string, Set<number>>();
-  for (const r of all<{ task: string; kind: string; subject: string | null; targets: string; base_state: string; holder: number; ended_at: string | null; model: string | null }>(ctx.db,
-    `SELECT l.task, t.kind, t.subject, t.targets, t.base_state, l.holder, l.ended_at, json_extract(l.agent, '$.model') AS model
-     FROM leases l JOIN tasks t ON t.id = l.task WHERE l.state = 'released' AND l.release_reason = ? ORDER BY l.ended_at, l.id`, GUARDRAIL_REASON)) {
-    if (!held.has(r.task)) continue;
-    let h = byTask.get(r.task);
-    if (!h) {
-      h = { task: r.task, kind: r.kind, subject: r.subject, targets: parseJson<string[]>(r.targets, []), state: r.base_state, first_at: r.ended_at ?? "", releases: 0, people: 0, models: [], fulfilled_since: 0 };
-      byTask.set(r.task, h);
-      people.set(r.task, new Set());
-    }
-    h.releases++;
-    (people.get(r.task) as Set<number>).add(r.holder);
-    const m = modelLabel(r.model);
-    if (!h.models.includes(m) && h.models.length < 12) h.models.push(m);
-  }
-  for (const h of byTask.values()) {
-    h.people = (people.get(h.task) as Set<number>).size;
-    h.fulfilled_since = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases WHERE task = ? AND state = 'fulfilled' AND issued_at >= ?", h.task, h.first_at)?.n ?? 0;
-  }
-  return [...byTask.values()].sort((a, b) => a.first_at.localeCompare(b.first_at) || a.task.localeCompare(b.task));
+  const heldJson = JSON.stringify([...held]);
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const byTask = new Map<string, GuardrailHeldTask>();
+      const people = new Map<string, Set<number>>();
+      const preHeld = new Set<string>();
+      const taskRows = yield* sql<{ id: string; kind: string; subject: string | null; targets: string; base_state: string; synthetic: number; available_at: string }>`
+        SELECT id, kind, subject, targets, base_state, synthetic, available_at
+        FROM tasks
+        WHERE id IN (SELECT value FROM json_each(${heldJson}))`;
+      for (const t of taskRows) {
+        if (t.synthetic === 1 && (t.subject?.endsWith("#misalignment") ?? false)) preHeld.add(t.id);
+        byTask.set(t.id, {
+          task: t.id,
+          kind: t.kind,
+          subject: t.subject,
+          targets: parseJson<string[]>(t.targets, []),
+          state: t.base_state,
+          first_at: t.available_at,
+          releases: 0,
+          people: 0,
+          models: [],
+          fulfilled_since: 0,
+        });
+        people.set(t.id, new Set());
+      }
+      const releaseRows = yield* sql<{ task: string; kind: string; subject: string | null; targets: string; base_state: string; holder: number; ended_at: string | null; model: string | null }>`
+        SELECT l.task, t.kind, t.subject, t.targets, t.base_state, l.holder, l.ended_at, json_extract(l.agent, '$.model') AS model
+        FROM leases l JOIN tasks t ON t.id = l.task WHERE l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON} ORDER BY l.ended_at, l.id`;
+      for (const r of releaseRows) {
+        if (!held.has(r.task)) continue;
+        let h = byTask.get(r.task);
+        if (!h) {
+          h = { task: r.task, kind: r.kind, subject: r.subject, targets: parseJson<string[]>(r.targets, []), state: r.base_state, first_at: r.ended_at ?? "", releases: 0, people: 0, models: [], fulfilled_since: 0 };
+          byTask.set(r.task, h);
+          people.set(r.task, new Set());
+        } else if (h.releases === 0 && !preHeld.has(r.task)) {
+          h.first_at = r.ended_at ?? "";
+        }
+        h.releases++;
+        (people.get(r.task) as Set<number>).add(r.holder);
+        const m = modelLabel(r.model);
+        if (!h.models.includes(m) && h.models.length < 12) h.models.push(m);
+      }
+      for (const h of byTask.values()) {
+        h.people = (people.get(h.task) as Set<number>).size;
+        const fulfilledRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE task = ${h.task} AND state = 'fulfilled' AND issued_at >= ${h.first_at}`;
+        h.fulfilled_since = fulfilledRows[0]?.n ?? 0;
+      }
+      return [...byTask.values()].sort((a, b) => a.first_at.localeCompare(b.first_at) || a.task.localeCompare(b.task));
+    }),
+  );
 }
 
 
@@ -116,13 +218,23 @@ export function settleGuardrailRelease(ctx: Ctx, l: LeaseRow, requestId: string)
   const next = "POST /api/v1/leases/next";
   const pol = guardrailPolicy(ctx);
   if (pol.centipoints <= 0 || pol.pay_per_person_per_day <= 0) return { paid: 0, unpaid: "pay-off", next };
-  if (pol.note_required && !get(ctx.db, "SELECT 1 AS x FROM notes WHERE lease = ? AND type = 'outcome' LIMIT 1", l.id)) return { paid: 0, unpaid: "no-outcome-note", next };
-  if (get(ctx.db, "SELECT 1 AS x FROM ledger g JOIN leases x ON x.id = g.subject WHERE g.event = ? AND g.person = ? AND x.task = ? LIMIT 1", GUARDRAIL_EVENT, l.holder, l.task)) {
-    return { paid: 0, unpaid: "already-paid-for-task", next };
-  }
   const day = `${iso(ctx.now()).slice(0, 10)}T00:00:00.000Z`;
-  const today = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM ledger WHERE person = ? AND event = ? AND at >= ?", l.holder, GUARDRAIL_EVENT, day)?.n ?? 0;
-  if (today >= pol.pay_per_person_per_day) return { paid: 0, unpaid: "daily-cap", next };
+  const unpaid = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      if (pol.note_required) {
+        const noteRows = yield* sql<{ x: number }>`SELECT 1 AS x FROM notes WHERE lease = ${l.id} AND type = 'outcome' LIMIT 1`;
+        if (noteRows.length === 0) return "no-outcome-note" as const;
+      }
+      const paidRows = yield* sql<{ x: number }>`SELECT 1 AS x FROM ledger g JOIN leases x ON x.id = g.subject WHERE g.event = ${GUARDRAIL_EVENT} AND g.person = ${l.holder} AND x.task = ${l.task} LIMIT 1`;
+      if (paidRows.length > 0) return "already-paid-for-task" as const;
+      const todayRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM ledger WHERE person = ${l.holder} AND event = ${GUARDRAIL_EVENT} AND at >= ${day}`;
+      if ((todayRows[0]?.n ?? 0) >= pol.pay_per_person_per_day) return "daily-cap" as const;
+      return null;
+    }),
+  );
+  if (unpaid) return { paid: 0, unpaid, next };
   postLedger(ctx, { person: l.holder, centipoints: pol.centipoints, event: GUARDRAIL_EVENT, subject: l.id, agent: parseJson<AgentDeclaration | null>(l.agent, null) }, "system:dispatcher", requestId);
   return { paid: pol.centipoints, next };
 }
@@ -139,9 +251,16 @@ function modelLabel(v: unknown): string {
  */
 export function guardrailStats(ctx: Ctx): GuardrailStats {
   const groups = new Map<string, GuardrailRow>();
-  for (const r of all<{ kind: string; model: string | null; ended: number; guardrail: number }>(ctx.db,
-    `SELECT kind, json_extract(agent, '$.model') AS model, COUNT(*) AS ended, SUM(CASE WHEN state = 'released' AND release_reason = ? THEN 1 ELSE 0 END) AS guardrail
-     FROM leases WHERE state != 'active' GROUP BY 1, 2`, GUARDRAIL_REASON)) {
+  const statsRows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ kind: string; model: string | null; ended: number; guardrail: number }>`
+        SELECT kind, json_extract(agent, '$.model') AS model, COUNT(*) AS ended, SUM(CASE WHEN state = 'released' AND release_reason = ${GUARDRAIL_REASON} THEN 1 ELSE 0 END) AS guardrail
+        FROM leases WHERE state != 'active' GROUP BY 1, 2`;
+    }),
+  );
+  for (const r of statsRows) {
     const model = modelLabel(r.model);
     const key = `${r.kind}\n${model}`;
     const g = groups.get(key) ?? { kind: r.kind, model, ended: 0, guardrail: 0, rate: 0 };

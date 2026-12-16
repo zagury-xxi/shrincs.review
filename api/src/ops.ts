@@ -1,14 +1,16 @@
 // Profile, reports, ledger, admin controls, badge actions and internal (HMAC) operations.
 import { applyResult } from "./autoreview.ts";
-import type { LeaseVerifyResult, QuotaResult } from "@shrincs/checker/internal-dto";
+import type { HeldIdsResult, LeaseVerifyResult, QuotaResult } from "@shrincs/checker/internal-dto";
 import { verifyInternal } from "@shrincs/checker/internal-hmac";
 import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
 import { readLedgerEntries } from "./ledger-reads.ts";
+import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { deleteControl, getControl, setControl } from "./controls.ts";
-import { all, get, run, tx } from "./db.ts";
+import { tx } from "./db.ts";
 import { releaseOnClose } from "./internal.ts";
 import { inGrace, leasePublic, leaseRow, linkSubmission, type LeaseRow } from "./leases.ts";
 import { standing } from "./onboarding.ts";
@@ -18,6 +20,10 @@ import { reviewQuestions } from "./questions.ts";
 import { offerFor, operatorAudit, operatorAuditEntries, pendingRoster, reservations, reserve, verifyFixed } from "./implementers.ts";
 import { EMERGENCY_MAX_DAYS } from "./throughput.ts";
 import { ApiError, DAY, HOUR, TIER_RANK, aliased, canonical, hmacHex, iso, isStringArray, parseJson, randomToken, sha256, utcDay } from "./util.ts";
+
+interface SqliteRunResult {
+  readonly changes: number | bigint;
+}
 
 /** Fields the capability profile no longer accepts (ADR 0019: no employer, funder or author-tie self-declarations). */
 const DROPPED_PROFILE_FIELDS = ["employers", "funders", "shrincs_author_ties"];
@@ -50,19 +56,31 @@ export function updateProfile(ctx: Ctx, person: number, body: Record<string, unk
   const field = (names: readonly string[]): unknown => aliased(sent, [...names.map((n) => `capability.${n}`), ...names]);
   const list = (names: readonly string[]): string[] | undefined => {
     const v = field(names);
-    if (v !== undefined && !isStringArray(v)) throw new ApiError("invalid-input", `${names[0]} must be a list of strings`);
+    if (v === undefined) return undefined;
+    if (!isStringArray(v) || v.length > 32 || v.some((s) => s.length > 64)) {
+      throw new ApiError("invalid-input", `${names[0]} must be a list of strings (at most 32 items, <= 64 chars each)`);
+    }
     return v;
   };
   const tracks = list(PROFILE_FIELDS.tracks);
   const tools = list(PROFILE_FIELDS.tools);
   const languages = list(PROFILE_FIELDS.languages);
   const budget = field(PROFILE_FIELDS.time_budget_minutes);
-  if (budget !== undefined && typeof budget !== "number") throw new ApiError("invalid-input", "time_budget_minutes must be a number");
+  if (budget !== undefined && (typeof budget !== "number" || !Number.isFinite(budget) || budget < 0 || budget > 100_800)) {
+    throw new ApiError("invalid-input", "time_budget_minutes must be a number (finite, in 0..100800)");
+  }
   if (tracks === undefined && tools === undefined && languages === undefined && budget === undefined) throw new ApiError("invalid-input", `no profile field; ${PROFILE_HELP}`);
   const capability = { tracks: tracks ?? [], tools: tools ?? [], time_budget_minutes: budget ?? null, languages: languages ?? [] };
   return tx(ctx.db, () => {
     const p = requirePerson(ctx, person);
-    run(ctx.db, "UPDATE people SET capability = ?, updated_at = ? WHERE id = ?", JSON.stringify(capability), iso(ctx.now()), person);
+    const updatedAt = iso(ctx.now());
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE people SET capability = ${JSON.stringify(capability)}, updated_at = ${updatedAt} WHERE id = ${person}`;
+      }),
+    );
     appendAudit(ctx.db, {
       at: iso(ctx.now()), actor: `u${person}`, op: "person.profile", object: `u${person}`,
       prior_state: canonical(parseJson(p.capability, {})), new_state: canonical(capability),
@@ -76,7 +94,20 @@ export function me(ctx: Ctx, person: number, requestId = "system"): Record<strin
   const p = syncException(ctx, requirePerson(ctx, person), requestId);
   const now = ctx.now();
   const since = iso(new Date(now.getTime() - 24 * HOUR));
-  const count = (sql: string, ...a: (string | number)[]) => get<{ n: number }>(ctx.db, sql, ...a)?.n ?? 0;
+  const counters = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const active = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'active'`;
+      const nonSubmitted24h = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'released' AND release_reason != 'submitted' AND ended_at >= ${since}`;
+      const fulfilled = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'fulfilled'`;
+      return {
+        active_leases: active[0]?.n ?? 0,
+        non_submitted_releases_24h: nonSubmitted24h[0]?.n ?? 0,
+        fulfilled_leases: fulfilled[0]?.n ?? 0,
+      };
+    }),
+  );
   return {
     id: p.id,
     login: p.login,
@@ -85,16 +116,17 @@ export function me(ctx: Ctx, person: number, requestId = "system"): Record<strin
     tier_inputs: parseJson(p.tier_inputs, {}),
     probation: p.probation_started !== null,
     limits: limits(ctx, p),
-    counters: {
-      active_leases: count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'active'", p.id),
-      non_submitted_releases_24h: count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'released' AND release_reason != 'submitted' AND ended_at >= ?", p.id, since),
-      fulfilled_leases: count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'fulfilled'", p.id),
-    },
+    counters,
     cooldown_until: p.cooldown_until,
     badge: isBadge(ctx, p.id),
     maintainer: isMaintainer(ctx, p.id),
     exception: ((ex) => (ex ? { tier: ex.tier, issue: ex.issue, expires: ex.expires } : null))(tierException(ctx, p.id)),
     capability: parseJson(p.capability, {}),
+    eligible_tracks: (() => {
+      const cap = parseJson<{ tracks?: unknown }>(p.capability, {});
+      const extra = Array.isArray(cap.tracks) ? cap.tracks.filter((x): x is string => typeof x === "string" && x !== "general") : [];
+      return ["general", ...extra];
+    })(),
     implementer: publicImplementer(ctx, p.id),
     // A quiet, optional offer when a maintainer reserved the role for this person (ADR 0025). Ignoring it does nothing.
     implementer_offer: offerFor(ctx, p.id),
@@ -115,13 +147,34 @@ export interface LedgerInput {
 export function postLedger(ctx: Ctx, e: LedgerInput, actor: string, requestId: string, reverses: number | null = null): number {
   return tx(ctx.db, () => {
     if (!Number.isInteger(e.centipoints)) throw new ApiError("invalid-input", "centipoints must be an integer");
-    const seq = (get<{ m: number | null }>(ctx.db, "SELECT MAX(seq) AS m FROM ledger")?.m ?? 0) + 1;
+    const seq = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ m: number | null }>`SELECT MAX(seq) AS m FROM ledger`;
+        return (rows[0]?.m ?? 0) + 1;
+      }),
+    );
     const at = iso(ctx.now());
     const pv = ctx.policy.points.version;
-    run(ctx.db, "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses) VALUES (?,?,?,?,?,?,?,?,?)",
-      seq, e.person, e.centipoints, e.event, e.subject, pv, at, e.agent ? JSON.stringify(e.agent) : null, reverses);
+    const agentJson = e.agent ? JSON.stringify(e.agent) : null;
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses) VALUES (${seq}, ${e.person}, ${e.centipoints}, ${e.event}, ${e.subject}, ${pv}, ${at}, ${agentJson}, ${reverses})`;
+      }),
+    );
     appendAudit(ctx.db, { at, actor, op: "ledger.post", object: e.subject, new_state: String(e.centipoints), reason: e.event, request_id: requestId, data: { seq, person: e.person, centipoints: e.centipoints, event: e.event, subject: e.subject, policy_version: pv, at, agent: e.agent ?? null, reverses } });
-    if (get(ctx.db, "SELECT 1 AS x FROM people WHERE id = ?", e.person)) {
+    const personExists = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM people WHERE id = ${e.person}`;
+        return rows.length > 0;
+      }),
+    );
+    if (personExists) {
       const t = refreshTier(ctx, e.person);
       if (t.prior !== t.tier) appendAudit(ctx.db, { at, actor: "system:tier", op: "person.tier", object: `u${e.person}`, prior_state: t.prior, new_state: t.tier, reason: "outcome", request_id: requestId, data: { inputs: t.inputs } });
     }
@@ -130,9 +183,19 @@ export function postLedger(ctx: Ctx, e: LedgerInput, actor: string, requestId: s
 }
 
 export function reverseLedger(ctx: Ctx, seq: number, actor: string, requestId: string): number {
-  const e = get<{ person: number; centipoints: number; subject: string; reverses: number | null }>(ctx.db, "SELECT * FROM ledger WHERE seq = ?", seq);
+  const { entry: e, alreadyReversed } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const entries = yield* sql<{ person: number; centipoints: number; subject: string; reverses: number | null }>`SELECT * FROM ledger WHERE seq = ${seq}`;
+      const entry = entries[0];
+      if (!entry) return { entry: undefined, alreadyReversed: false };
+      const rev = yield* sql<{ x: number }>`SELECT 1 AS x FROM ledger WHERE reverses = ${seq}`;
+      return { entry, alreadyReversed: rev.length > 0 };
+    }),
+  );
   if (!e) throw new ApiError("invalid-input", "not-found: ledger entry", undefined, 404);
-  if (get(ctx.db, "SELECT 1 AS x FROM ledger WHERE reverses = ?", seq)) throw new ApiError("invalid-input", "already-reversed");
+  if (alreadyReversed) throw new ApiError("invalid-input", "already-reversed");
   return postLedger(ctx, { person: e.person, centipoints: -e.centipoints, event: "reversal", subject: e.subject }, actor, requestId, seq);
 }
 
@@ -151,19 +214,33 @@ export function myLedger(ctx: Ctx, person: number): Record<string, unknown> {
 export function report(ctx: Ctx, person: number, kind: "prior-work" | "content-concern", body: Record<string, unknown>, requestId: string): Record<string, unknown> {
   // protocol.txt 5.7 sends "lease_id" and 9.3 sends "object_id"; "object" is the original name. All are accepted.
   const object = aliased(body, ["object", "object_id", "lease_id"]);
-  if (typeof object !== "string" || !/^[A-Za-z]+-[A-Za-z0-9-#]+$/.test(object)) throw new ApiError("invalid-input", "object id (object, object_id or lease_id)");
-  const url = typeof body.url === "string" ? body.url : null;
-  if (kind === "prior-work" && (!url || !/^https?:\/\//.test(url))) throw new ApiError("invalid-input", "url required");
+  if (typeof object !== "string" || object.length > 120 || !/^[A-Za-z]+-[A-Za-z0-9-#]+$/.test(object)) throw new ApiError("invalid-input", "object id (object, object_id or lease_id)");
+  const url = typeof body.url === "string" ? body.url.trim() : null;
+  if (url !== null && (url.length > 500 || !/^https?:\/\/[^\s<>"]+$/i.test(url))) throw new ApiError("invalid-input", "url must be a valid http(s) URL (<= 500 chars)");
+  if (kind === "prior-work" && !url) throw new ApiError("invalid-input", "url required");
   // protocol.txt 9.3 names the free text "reason"; "note" is the original name. Both are accepted.
   const text = aliased(body, ["note", "reason"]);
   const note = typeof text === "string" ? text.slice(0, 3000) : null;
   return tx(ctx.db, () => {
+    requirePerson(ctx, person);
     const now = iso(ctx.now());
     const id = `RPT-${randomToken(8)}`;
-    run(ctx.db, "INSERT INTO reports (id, kind, reporter, object, url, note, at, state) VALUES (?,?,?,?,?,?,?, 'open')", id, kind, person, object, url, note, now);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO reports (id, kind, reporter, object, url, note, at, state) VALUES (${id}, ${kind}, ${person}, ${object}, ${url}, ${note}, ${now}, 'open')`;
+      }),
+    );
     appendAudit(ctx.db, { at: now, actor: `u${person}`, op: `report.${kind}`, object, new_state: "open", request_id: requestId, data: { report: id, url } });
     const triage = `TRI-${randomToken(8)}`;
-    run(ctx.db, "INSERT INTO triage_proposals (id, source_report, object, at, state) VALUES (?,?,?,?, 'proposed')", triage, id, object, now);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO triage_proposals (id, source_report, object, at, state) VALUES (${triage}, ${id}, ${object}, ${now}, 'proposed')`;
+      }),
+    );
     appendAudit(ctx.db, { at: now, actor: "system:dispatcher", op: "triage.propose", object: triage, new_state: "proposed", reason: `${kind} report ${id}`, request_id: requestId });
     return { report: id, triage_proposal: triage, state: "open" };
   });
@@ -175,15 +252,29 @@ export function confirmHuman(ctx: Ctx, person: number, review: string, requestId
   if (!/^REV-\d{6,}$/.test(review)) throw new ApiError("invalid-input", "review id");
   if (!isBadge(ctx, person)) throw new ApiError("not-eligible", "badge-required");
   return tx(ctx.db, () => {
-    const prev = get<{ person: number; at: string }>(ctx.db, "SELECT * FROM human_confirmations WHERE review = ?", review);
+    const { prev, owned } = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const existing = yield* sql<{ person: number; at: string }>`SELECT * FROM human_confirmations WHERE review = ${review}`;
+        if (existing[0]) return { prev: existing[0], owned: false };
+        const assigned = yield* sql<{ x: number }>`SELECT 1 AS x FROM lease_ids WHERE id = ${review} AND person = ${person}`;
+        return { prev: undefined, owned: assigned.length > 0 };
+      }),
+    );
     if (prev) {
       if (prev.person !== person) throw new ApiError("not-eligible", "confirmed-by-another-person");
       return { review, confirmed_at: prev.at };
     }
-    const owned = get(ctx.db, "SELECT 1 AS x FROM lease_ids WHERE id = ? AND person = ?", review, person);
     if (!owned) throw new ApiError("not-eligible", "review-not-assigned-to-caller");
     const now = iso(ctx.now());
-    run(ctx.db, "INSERT INTO human_confirmations (review, person, at) VALUES (?,?,?)", review, person, now);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO human_confirmations (review, person, at) VALUES (${review}, ${person}, ${now})`;
+      }),
+    );
     appendAudit(ctx.db, { at: now, actor: `u${person}`, op: "review.confirm-human", object: review, new_state: "confirmed", request_id: requestId });
     return { review, confirmed_at: now };
   });
@@ -196,12 +287,25 @@ export function acceptAnswer(ctx: Ctx, person: number, discussion: number, body:
   if (typeof comment !== "string" || !comment) throw new ApiError("invalid-input", "comment_id");
   const id = `BOT-${sha256(`${discussion}:${comment}`).slice(0, 16)}`;
   return tx(ctx.db, () => {
-    const prev = get<{ id: string; at: string }>(ctx.db, "SELECT id, at FROM bot_requests WHERE id = ?", id);
+    const prev = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ id: string; at: string }>`SELECT id, at FROM bot_requests WHERE id = ${id}`;
+        return rows[0];
+      }),
+    );
     if (prev) return { request: prev.id, state: "queued", at: prev.at };
     const now = iso(ctx.now());
     const payload = canonical({ op: "markDiscussionCommentAsAnswer", discussion, comment_id: comment, on_behalf_of: person, at: now });
     const signature = `sha256=${hmacHex(ctx.secrets.botRequestKey, payload)}`;
-    run(ctx.db, "INSERT INTO bot_requests (id, kind, payload, signature, at, state) VALUES (?, 'accept-answer', ?, ?, ?, 'queued')", id, payload, signature, now);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO bot_requests (id, kind, payload, signature, at, state) VALUES (${id}, 'accept-answer', ${payload}, ${signature}, ${now}, 'queued')`;
+      }),
+    );
     appendAudit(ctx.db, { at: now, actor: `u${person}`, op: "question.accept-answer", object: `discussion:${discussion}`, new_state: "queued", request_id: requestId, data: { request: id, comment_id: comment } });
     return { request: id, state: "queued", at: now };
   });
@@ -223,10 +327,24 @@ export function reassign(ctx: Ctx, actor: string, id: string, body: Record<strin
     if (l.reassigned_at) return { lease: id, task: l.task, slot: l.slot, state: "requeued", replayed: true };
     if (l.state !== "expired" && l.state !== "released") throw new ApiError("invalid-input", `lease-${l.state}: only expired or released slots can be reassigned`);
     const now = iso(ctx.now());
-    run(ctx.db, "UPDATE leases SET reassigned_at = ? WHERE id = ?", now, id);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE leases SET reassigned_at = ${now} WHERE id = ${id}`;
+      }),
+    );
     // A review task the import closed because its subject is decided stays closed: the freed slot is not offered again.
     // So does a question retired as answered (ADR 0037 amendment, dispatch-3).
-    if (!closedAsDecided(ctx, l.task) && !retiredAsAnswered(ctx, l.task)) run(ctx.db, "UPDATE tasks SET base_state = 'open' WHERE id = ? AND base_state = 'done'", l.task);
+    if (!closedAsDecided(ctx, l.task) && !retiredAsAnswered(ctx, l.task)) {
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE tasks SET base_state = 'open' WHERE id = ${l.task} AND base_state = 'done'`;
+        }),
+      );
+    }
     appendAudit(ctx.db, { at: now, actor, op: "lease.reassign", object: id, prior_state: l.state, new_state: l.state, reason, request_id: requestId, data: { task: l.task, slot: l.slot } });
     return { lease: id, task: l.task, slot: l.slot, state: "requeued" };
   });
@@ -240,7 +358,13 @@ export function revoke(ctx: Ctx, actor: string, id: string, body: Record<string,
     if (l.state === "revoked") return { lease: leasePublic(ctx, l), replayed: true };
     if (l.state !== "active") throw new ApiError("invalid-input", `lease-${l.state}: only active leases can be revoked`);
     const now = iso(ctx.now());
-    run(ctx.db, "UPDATE leases SET state = 'revoked', ended_at = ?, public_reason = ? WHERE id = ?", now, reason, id);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE leases SET state = 'revoked', ended_at = ${now}, public_reason = ${reason} WHERE id = ${id}`;
+      }),
+    );
     appendAudit(ctx.db, { at: now, actor, op: "lease.revoke", object: id, prior_state: "active", new_state: "revoked", reason, request_id: requestId, data: { ended_at: now } });
     return { lease: leasePublic(ctx, leaseRow(ctx, id) as LeaseRow) };
   });
@@ -253,7 +377,13 @@ export function approveRunner(ctx: Ctx, person: number, pr: number, body: Record
   if (!Number.isInteger(pr) || pr < 1) throw new ApiError("invalid-input", "pr");
   return tx(ctx.db, () => {
     const now = iso(ctx.now());
-    const r = run(ctx.db, "INSERT OR IGNORE INTO runner_approvals (pr, head_sha, by, reason, at) VALUES (?,?,?,?,?)", pr, sha, person, reason, now);
+    const r = runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return (yield* sql`INSERT OR IGNORE INTO runner_approvals (pr, head_sha, by, reason, at) VALUES (${pr}, ${sha}, ${person}, ${reason}, ${now})`.raw) as SqliteRunResult;
+      }),
+    );
     if (Number(r.changes) > 0) appendAudit(ctx.db, { at: now, actor: `u${person}`, op: "runner.approve", object: `PR#${pr}`, new_state: sha, reason, request_id: requestId });
     return { pr, head_sha: sha, approved: true };
   });
@@ -302,7 +432,17 @@ export function control(ctx: Ctx, actor: number | string, body: Record<string, u
         if (!/^(global|kind:[a-z-]+|task:[A-Za-z0-9-]+)$/.test(scope)) throw new ApiError("invalid-input", "scope: global | kind:<kind> | task:<id>");
         if (action === "pause") setControl(ctx, `pause:${scope}`, { paused: true }, reason, by);
         else deleteControl(ctx, `pause:${scope}`);
-        if (scope.startsWith("task:")) run(ctx.db, "UPDATE tasks SET base_state = ? WHERE id = ? AND base_state IN ('open','paused')", action === "pause" ? "paused" : "open", scope.slice(5));
+        if (scope.startsWith("task:")) {
+          const nextState = action === "pause" ? "paused" : "open";
+          const taskId = scope.slice(5);
+          runSqlSync(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`UPDATE tasks SET base_state = ${nextState} WHERE id = ${taskId} AND base_state IN ('open','paused')`;
+            }),
+          );
+        }
         audit(scope, action === "pause" ? "running" : "paused", action === "pause" ? "paused" : "running");
         return { action, scope };
       }
@@ -316,7 +456,7 @@ export function control(ctx: Ctx, actor: number | string, body: Record<string, u
       case "cap": {
         const scope = body.scope;
         const leases = body.leases;
-        if (typeof scope !== "string" || !/^(tier:(T[0-3]|E|M)|person:\d+)$/.test(scope)) throw new ApiError("invalid-input", "scope: tier:<T> | person:<id>");
+        if (typeof scope !== "string" || !/^(tier:(T[0-5]|E|M)|person:\d+)$/.test(scope)) throw new ApiError("invalid-input", "scope: tier:<T> | person:<id>");
         if (typeof leases !== "number" || !Number.isInteger(leases) || leases < 0) throw new ApiError("invalid-input", "leases");
         setControl(ctx, `cap:${scope}`, { leases }, reason, by);
         audit(scope, null, String(leases), { leases });
@@ -324,7 +464,7 @@ export function control(ctx: Ctx, actor: number | string, body: Record<string, u
       }
       case "uncap": {
         const scope = body.scope;
-        if (typeof scope !== "string" || !/^(tier:(T[0-3]|E|M)|person:\d+)$/.test(scope)) throw new ApiError("invalid-input", "scope: tier:<T> | person:<id>");
+        if (typeof scope !== "string" || !/^(tier:(T[0-5]|E|M)|person:\d+)$/.test(scope)) throw new ApiError("invalid-input", "scope: tier:<T> | person:<id>");
         deleteControl(ctx, `cap:${scope}`);
         audit(scope, "capped", "default");
         return { action, scope };
@@ -353,15 +493,38 @@ export function control(ctx: Ctx, actor: number | string, body: Record<string, u
       case "suspend": {
         const target = body.person;
         if (typeof target !== "number") throw new ApiError("invalid-input", "person");
-        run(ctx.db, "UPDATE people SET suspended_reason = ? WHERE id = ?", reason, target);
-        run(ctx.db, "UPDATE sessions SET revoked_at = ? WHERE person = ? AND revoked_at IS NULL", now, target);
-        audit(`u${target}`, "active", "suspended");
-        return { action, person: target };
+        const activeLeases = runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            return yield* sql<{ id: string }>`SELECT id FROM leases WHERE holder = ${target} AND state = 'active' ORDER BY id`;
+          }),
+        );
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE people SET suspended_reason = ${reason} WHERE id = ${target}`;
+            yield* sql`UPDATE sessions SET revoked_at = ${now} WHERE person = ${target} AND revoked_at IS NULL`;
+            yield* sql`UPDATE leases SET state = 'revoked', ended_at = ${now}, public_reason = 'account-suspended' WHERE holder = ${target} AND state = 'active'`;
+          }),
+        );
+        for (const l of activeLeases) {
+          appendAudit(ctx.db, { at: now, actor: by, op: "lease.revoke", object: l.id, prior_state: "active", new_state: "revoked", reason: "account-suspended", request_id: requestId, data: { ended_at: now } });
+        }
+        audit(`u${target}`, "active", "suspended", { revoked_leases: activeLeases.map((l) => l.id) });
+        return { action, person: target, revoked_leases: activeLeases.map((l) => l.id) };
       }
       case "unsuspend": {
         const target = body.person;
         if (typeof target !== "number") throw new ApiError("invalid-input", "person");
-        run(ctx.db, "UPDATE people SET suspended_reason = NULL WHERE id = ?", target);
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE people SET suspended_reason = NULL WHERE id = ${target}`;
+          }),
+        );
         audit(`u${target}`, "suspended", "active");
         return { action, person: target };
       }
@@ -384,10 +547,24 @@ export function control(ctx: Ctx, actor: number | string, body: Record<string, u
         const object = body.object;
         const category = body.category;
         if (typeof object !== "string" || !["illegal-content", "pii", "license-violation"].includes(category as string)) throw new ApiError("invalid-input", "object, category: illegal-content | pii | license-violation");
-        const row = get<{ title: string; claim: string; body: string; state: string }>(ctx.db, "SELECT * FROM intake WHERE id = ?", object);
+        const row = runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{ title: string; claim: string; body: string; state: string }>`SELECT * FROM intake WHERE id = ${object}`;
+            return rows[0];
+          }),
+        );
         if (!row) throw new ApiError("invalid-input", `not-found: ${object}`, undefined, 404);
         const hash = sha256(canonical({ title: row.title, claim: row.claim, body: row.body }));
-        run(ctx.db, "UPDATE intake SET state = 'redacted', title = '[redacted]', claim = '', body = '', redaction = ? WHERE id = ?", JSON.stringify({ category, content_sha256: hash, reason, at: now }), object);
+        const redactionJson = JSON.stringify({ category, content_sha256: hash, reason, at: now });
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE intake SET state = 'redacted', title = '[redacted]', claim = '', body = '', redaction = ${redactionJson} WHERE id = ${object}`;
+          }),
+        );
         audit(object, row.state, "redacted", { category, content_sha256: hash });
         return { action, object, category, content_sha256: hash };
       }
@@ -419,8 +596,15 @@ export function operatorControl(ctx: Ctx, actor: string, body: Record<string, un
 
 /** The controls listing behind GET /api/v1/admin/controls (and `hostctl controls`). Private data: never public. */
 export function listControls(ctx: Ctx): Record<string, unknown> {
+  const controls = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ scope: string; value: string; reason: string; by: string; at: string }>`SELECT * FROM controls ORDER BY scope`;
+    }),
+  );
   return {
-    controls: all<{ scope: string; value: string; reason: string; by: string; at: string }>(ctx.db, "SELECT * FROM controls ORDER BY scope"),
+    controls,
     implementer_reservations: reservations(ctx),
     implementer_roster_pending: pendingRoster(ctx),
     operator_audit: operatorAuditEntries(ctx),
@@ -433,16 +617,29 @@ export interface HmacHeaders {
   timestamp: string | undefined;
   delivery: string | undefined;
   signature: string | undefined;
+  signatureV2?: string | undefined;
 }
 
 export function recordDelivery(ctx: Ctx, delivery: string): void {
-  const ins = run(ctx.db, "INSERT OR IGNORE INTO deliveries (id, at) VALUES (?, ?)", delivery, iso(ctx.now()));
+  const at = iso(ctx.now());
+  const ins = runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return (yield* sql`INSERT OR IGNORE INTO deliveries (id, at) VALUES (${delivery}, ${at})`.raw) as SqliteRunResult;
+    }),
+  );
   if (Number(ins.changes) === 0) throw new ApiError("idempotency-conflict", "duplicate-delivery", undefined, 409);
 }
 
 /** Verify the internal HMAC headers with the shared implementation (`@shrincs/checker/internal-hmac`, ADR 0007/4002). */
-export function verifyHmac(ctx: Ctx, h: HmacHeaders, body: string, opts: { dedupe: boolean }): string {
-  const r = verifyInternal(ctx.secrets.internalHmacKey, h, body, ctx.now());
+export function verifyHmac(
+  ctx: Ctx,
+  h: HmacHeaders,
+  body: string,
+  opts: { dedupe: boolean; req?: { method: string; pathWithQuery: string } },
+): string {
+  const r = verifyInternal(ctx.secrets.internalHmacKey, h, body, ctx.now(), opts.req);
   if (!r.ok) throw new ApiError("unauthenticated", r.reason);
   if (opts.dedupe) recordDelivery(ctx, r.delivery);
   return r.delivery;
@@ -463,22 +660,68 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
     case "pr.synchronized": {
       const pr = num(ev.pr, "pr");
       const author = num(ev.author, "author");
-      const lease = typeof ev.lease === "string" ? ev.lease : null;
+      const named = typeof ev.lease === "string" ? ev.lease : null;
       const failing = ev.checks === "failing";
       return tx(ctx.db, () => {
-        run(ctx.db, `INSERT INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (?,?, 'open', ?, ?, ?)
-          ON CONFLICT(pr) DO UPDATE SET state = 'open', lease = excluded.lease, updated_at = excluded.updated_at,
-          failing_since = CASE WHEN ? = 1 THEN COALESCE(prs.failing_since, excluded.updated_at) ELSE NULL END`, pr, author, failing ? now : null, lease, now, failing ? 1 : 0);
+        // The lease comes from the head branch name, which anyone can choose. Record it only when the PR author
+        // holds it: otherwise a fork PR on `t/<task>/<someone else's lease>` would withhold that task and later let
+        // the sweeper's stale close release the victim's lease.
+        const lease = named && leaseRow(ctx, named)?.holder === author ? named : null;
+        // A merged pull request stays merged: a gate run that started before the merge can post its event after
+        // `pr.merged`, and that late event must not put the pull request back on the author's attention list, take
+        // the task back to awaiting-outcome or reset its intake page (issues 16785, 17658, 20850). GitHub cannot
+        // reopen a merged pull request, so nothing is lost by ignoring the event.
+        const existingState = runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{ state: string }>`SELECT state FROM prs WHERE pr = ${pr}`;
+            return rows[0]?.state;
+          }),
+        );
+        if (existingState === "merged") return { pr, recorded: false, state: "merged" };
+        const failingSince = failing ? now : null;
+        const failingFlag = failing ? 1 : 0;
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`INSERT INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (${pr}, ${author}, 'open', ${failingSince}, ${lease}, ${now})
+              ON CONFLICT(pr) DO UPDATE SET state = 'open', lease = excluded.lease, updated_at = excluded.updated_at,
+              failing_since = CASE WHEN ${failingFlag} = 1 THEN COALESCE(prs.failing_since, excluded.updated_at) ELSE NULL END`;
+            // A holder may link a PR number before GitHub has it (linkSubmission skips the author check then). Once
+            // the PR exists, links from anyone but its author are void; dropping them lets the author link it.
+            yield* sql`DELETE FROM submissions WHERE pr = ${pr}
+              AND lease IN (SELECT id FROM leases WHERE holder != ${author})`;
+          }),
+        );
         const out: Record<string, unknown> = { pr, recorded: true };
         const f = ev.finding as FindingPayload | undefined;
         if (f && ev.submission_gate === "passed") {
           // REQ-1211 intake page only once submission-gate has passed.
           const prUrl = typeof ev.pr_url === "string" ? ev.pr_url : `https://github.com/${ctx.config.contentRepo}/pull/${pr}`;
-          const prev = get<{ state: string }>(ctx.db, "SELECT state FROM intake WHERE id = ?", f.id);
+          const prev = runSqlRead(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const rows = yield* sql<{ state: string }>`SELECT state FROM intake WHERE id = ${f.id}`;
+              return rows[0];
+            }),
+          );
           if (prev?.state !== "redacted") {
-            run(ctx.db, `INSERT INTO intake (id, pr, pr_url, title, claim, body, finding_type, claimed_severity, author, author_login, received_at, state) VALUES (?,?,?,?,?,?,?,?,?,?,?, 'intake')
-              ON CONFLICT(id) DO UPDATE SET title = excluded.title, claim = excluded.claim, body = excluded.body, finding_type = excluded.finding_type, claimed_severity = excluded.claimed_severity, state = 'intake'`,
-              f.id, pr, prUrl, String(f.title).slice(0, 300), String(f.claim).slice(0, 5000), String(f.body ?? "").slice(0, 256 * 1024), f.finding_type, f.claimed_severity, author, String(ev.author_login ?? ""), now);
+            const title = String(f.title).slice(0, 300);
+            const claim = String(f.claim).slice(0, 5000);
+            const bodyText = String(f.body ?? "").slice(0, 256 * 1024);
+            const authorLogin = String(ev.author_login ?? "");
+            runSqlSync(
+              ctx.db,
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                yield* sql`INSERT INTO intake (id, pr, pr_url, title, claim, body, finding_type, claimed_severity, author, author_login, received_at, state)
+                  VALUES (${f.id}, ${pr}, ${prUrl}, ${title}, ${claim}, ${bodyText}, ${f.finding_type}, ${f.claimed_severity}, ${author}, ${authorLogin}, ${now}, 'intake')
+                  ON CONFLICT(id) DO UPDATE SET title = excluded.title, claim = excluded.claim, body = excluded.body, finding_type = excluded.finding_type, claimed_severity = excluded.claimed_severity, state = 'intake'`;
+              }),
+            );
             appendAudit(ctx.db, { at: now, actor, op: "intake.record", object: f.id, prior_state: prev?.state ?? null, new_state: "intake", request_id: requestId, data: { pr } });
             out.intake = f.id;
           }
@@ -487,9 +730,22 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
             if (l && l.holder === author) out.link = linkSubmission(ctx, actor, l, { pr, pr_url: prUrl, claim: f.claim, evidence: f.evidence ?? "", targets: f.targets ?? [], finding_id: f.id }, requestId);
           }
         } else if (f && ev.submission_gate === "failed") {
-          const prev = get<{ state: string }>(ctx.db, "SELECT state FROM intake WHERE id = ?", f.id);
+          const prev = runSqlRead(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const rows = yield* sql<{ state: string }>`SELECT state FROM intake WHERE id = ${f.id}`;
+              return rows[0];
+            }),
+          );
           if (prev && prev.state === "intake") {
-            run(ctx.db, "UPDATE intake SET state = 'intake-rejected' WHERE id = ?", f.id);
+            runSqlSync(
+              ctx.db,
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                yield* sql`UPDATE intake SET state = 'intake-rejected' WHERE id = ${f.id}`;
+              }),
+            );
             appendAudit(ctx.db, { at: now, actor, op: "intake.state", object: f.id, prior_state: "intake", new_state: "intake-rejected", request_id: requestId });
           }
         }
@@ -500,31 +756,74 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
     case "pr.merged": {
       const pr = num(ev.pr, "pr");
       return tx(ctx.db, () => {
-        run(ctx.db, "UPDATE prs SET state = ?, failing_since = NULL, updated_at = ? WHERE pr = ?", type === "pr.merged" ? "merged" : "closed", now, pr);
-        const row = get<{ id: string; state: string }>(ctx.db, "SELECT id, state FROM intake WHERE pr = ?", pr);
+        const nextPrState = type === "pr.merged" ? "merged" : "closed";
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE prs SET state = ${nextPrState}, failing_since = NULL, updated_at = ${now} WHERE pr = ${pr}`;
+          }),
+        );
+        const row = runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{ id: string; state: string }>`SELECT id, state FROM intake WHERE pr = ${pr}`;
+            return rows[0];
+          }),
+        );
         if (row && row.state !== "redacted") {
           const next = type === "pr.merged" ? "merged" : "withdrawn";
-          run(ctx.db, "UPDATE intake SET state = ? WHERE id = ?", next, row.id);
+          runSqlSync(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`UPDATE intake SET state = ${next} WHERE id = ${row.id}`;
+            }),
+          );
           appendAudit(ctx.db, { at: now, actor, op: "intake.state", object: row.id, prior_state: row.state, new_state: next, request_id: requestId });
         }
         const subject = typeof ev.subject === "string" ? ev.subject : row?.id;
-        if (type === "pr.merged" && subject) run(ctx.db, "INSERT OR IGNORE INTO merges (subject, merged_at) VALUES (?, ?)", subject, typeof ev.merged_at === "string" ? ev.merged_at : now);
+        if (type === "pr.merged" && subject) {
+          const mergedAt = typeof ev.merged_at === "string" ? ev.merged_at : now;
+          runSqlSync(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`INSERT OR IGNORE INTO merges (subject, merged_at) VALUES (${subject}, ${mergedAt})`;
+            }),
+          );
+        }
         // Sweeper closes (§7.5) carry `lease_release` (e.g. "time-exhausted" for `stale`) and a close `reason`.
         const released = type === "pr.closed" ? releaseOnClose(ctx, pr, ev, requestId) : null;
         if (type === "pr.merged") {
-          for (const { task } of all<{ task: string }>(ctx.db,
-            `SELECT DISTINCT l.task FROM submissions s JOIN leases l ON l.id = s.lease WHERE s.pr = ? AND (s.closing = 1 OR s.finding_id IS NOT NULL)
-             UNION
-             SELECT DISTINCT l.task FROM prs p JOIN leases l ON l.id = p.lease WHERE p.pr = ?`, pr, pr)) {
+          const tasks = runSqlRead(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              return yield* sql<{ task: string }>`SELECT DISTINCT l.task FROM submissions s JOIN leases l ON l.id = s.lease WHERE s.pr = ${pr} AND (s.closing = 1 OR s.finding_id IS NOT NULL)
+                UNION
+                SELECT DISTINCT l.task FROM prs p JOIN leases l ON l.id = p.lease WHERE p.pr = ${pr}`;
+            }),
+          );
+          for (const { task } of tasks) {
             settleAnswered(ctx, task, requestId, "system:dispatcher");
           }
         }
-        return { pr, state: type === "pr.merged" ? "merged" : "closed", ...(released ? { lease_release: released } : {}) };
+        return { pr, state: nextPrState, ...(released ? { lease_release: released } : {}) };
       });
     }
     case "pr.checks": {
       const pr = num(ev.pr, "pr");
-      run(ctx.db, "UPDATE prs SET failing_since = CASE WHEN ? = 'failure' THEN COALESCE(failing_since, ?) ELSE NULL END, updated_at = ? WHERE pr = ?", String(ev.conclusion), now, now, pr);
+      const conclusion = String(ev.conclusion);
+      // Only an open pull request can be failing (protocol 5.2: the remedies are fix or close).
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE prs SET failing_since = CASE WHEN state = 'open' AND ${conclusion} = 'failure' THEN COALESCE(failing_since, ${now}) ELSE NULL END, updated_at = CASE WHEN state = 'open' THEN ${now} ELSE updated_at END WHERE pr = ${pr}`;
+        }),
+      );
       return { pr };
     }
     case "lease.link": {
@@ -548,26 +847,58 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
     case "review.result": {
       const reviewer = num(ev.reviewer, "reviewer");
       const authors = Array.isArray(ev.authors) ? (ev.authors as number[]) : [];
+      const subject = String(ev.subject);
+      const matched = ev.matched === true ? 1 : ev.matched === false ? 0 : null;
+      const violation = ev.violation === true ? 1 : 0;
       return tx(ctx.db, () => {
-        recordReviewHistory(ctx, reviewer, authors, String(ev.subject), typeof ev.at === "string" ? ev.at : now, "outcome");
-        run(ctx.db, "UPDATE review_history SET matched = ?, violation = ? WHERE reviewer = ? AND subject = ?", ev.matched === true ? 1 : ev.matched === false ? 0 : null, ev.violation === true ? 1 : 0, reviewer, String(ev.subject));
-        appendAudit(ctx.db, { at: now, actor: "internal:outcome", op: "review.result", object: String(ev.subject), new_state: ev.matched === true ? "matched" : ev.matched === false ? "mismatched" : "counted", request_id: requestId, data: { reviewer, authors, matched: ev.matched ?? null, violation: ev.violation === true } });
-        if (get(ctx.db, "SELECT 1 AS x FROM people WHERE id = ?", reviewer)) refreshTier(ctx, reviewer);
+        recordReviewHistory(ctx, reviewer, authors, subject, typeof ev.at === "string" ? ev.at : now, "outcome");
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE review_history SET matched = ${matched}, violation = ${violation} WHERE reviewer = ${reviewer} AND subject = ${subject}`;
+          }),
+        );
+        appendAudit(ctx.db, { at: now, actor: "internal:outcome", op: "review.result", object: subject, new_state: ev.matched === true ? "matched" : ev.matched === false ? "mismatched" : "counted", request_id: requestId, data: { reviewer, authors, matched: ev.matched ?? null, violation: ev.violation === true } });
+        const reviewerExists = runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM people WHERE id = ${reviewer}`;
+            return rows.length > 0;
+          }),
+        );
+        if (reviewerExists) refreshTier(ctx, reviewer);
         return { reviewer };
       });
     }
     case "auto-review.result":
       return applyResult(ctx, ev, requestId);
     case "question.needs-expert": {
-      run(ctx.db, "INSERT OR IGNORE INTO advisory (kind, object, at) VALUES ('needs-expert', ?, ?)", String(ev.object), now);
+      const object = String(ev.object);
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT OR IGNORE INTO advisory (kind, object, at) VALUES ('needs-expert', ${object}, ${now})`;
+        }),
+      );
       return { recorded: true };
     }
     case "orchestrator.run": {
       const run_ = ev.run as Record<string, unknown> | undefined;
       if (!run_ || typeof run_.id !== "string") throw new ApiError("invalid-input", "run");
+      const runId = run_.id;
+      const runJson = JSON.stringify(run_);
       tx(ctx.db, () => {
-        run(ctx.db, "INSERT OR REPLACE INTO orchestrator_runs (id, at, data) VALUES (?,?,?)", run_.id as string, now, JSON.stringify(run_));
-        appendAudit(ctx.db, { at: now, actor: "orchestrator", op: "orchestrator.run", object: run_.id as string, new_state: "recorded", request_id: requestId });
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`INSERT OR REPLACE INTO orchestrator_runs (id, at, data) VALUES (${runId}, ${now}, ${runJson})`;
+          }),
+        );
+        appendAudit(ctx.db, { at: now, actor: "orchestrator", op: "orchestrator.run", object: runId, new_state: "recorded", request_id: requestId });
       });
       return { recorded: true };
     }
@@ -589,13 +920,38 @@ export function consumeQuota(ctx: Ctx, body: Record<string, unknown>, requestId:
   if (typeof jobId !== "string" || !jobId || typeof person !== "number") throw new ApiError("invalid-input", "job_id, person");
   const jobType = typeof body.job_type === "string" ? body.job_type : "harness-untrusted";
   return tx(ctx.db, () => {
-    const prev = get<{ allowed: number; reason: string; day: string }>(ctx.db, "SELECT * FROM quota_jobs WHERE job_id = ?", jobId);
+    const prev = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ allowed: number; reason: string; day: string }>`SELECT * FROM quota_jobs WHERE job_id = ${jobId}`;
+        return rows[0];
+      }),
+    );
     const day = utcDay(ctx.now());
     const quotaPerDay = jobQuota(ctx, person);
-    const used = () => get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM quota_jobs WHERE person = ? AND day = ? AND allowed = 1", person, day)?.n ?? 0;
+    const used = () => runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM quota_jobs WHERE person = ${person} AND day = ${day} AND allowed = 1`;
+        return rows[0]?.n ?? 0;
+      }),
+    );
     if (prev) return { job_id: jobId, allowed: prev.allowed === 1, reason: prev.reason, remaining: Math.max(0, quotaPerDay - used()), replayed: true };
-    const p = get<{ tier: string; suspended_reason: string | null }>(ctx.db, "SELECT tier, suspended_reason FROM people WHERE id = ?", person);
-    const approved = typeof body.pr === "number" && typeof body.head_sha === "string" && !!get(ctx.db, "SELECT 1 AS x FROM runner_approvals WHERE pr = ? AND head_sha = ?", body.pr, body.head_sha);
+    const { p, approved } = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const people = yield* sql<{ tier: string; suspended_reason: string | null }>`SELECT tier, suspended_reason FROM people WHERE id = ${person}`;
+        let isApproved = false;
+        if (typeof body.pr === "number" && Number.isFinite(body.pr) && typeof body.head_sha === "string") {
+          const approvals = yield* sql<{ x: number }>`SELECT 1 AS x FROM runner_approvals WHERE pr = ${body.pr} AND head_sha = ${body.head_sha}`;
+          isApproved = approvals.length > 0;
+        }
+        return { p: people[0], approved: isApproved };
+      }),
+    );
     let allowed = false;
     let reason = "ok";
     if (approved) {
@@ -605,7 +961,15 @@ export function consumeQuota(ctx: Ctx, body: Record<string, unknown>, requestId:
     else if (!p || (TIER_RANK[p.tier] ?? 0) < 1) reason = "below-entry-bar";
     else if (used() >= quotaPerDay) reason = "quota-exhausted";
     else allowed = true;
-    run(ctx.db, "INSERT INTO quota_jobs (job_id, person, job_type, day, allowed, reason, at) VALUES (?,?,?,?,?,?,?)", jobId, person, jobType, day, allowed ? 1 : 0, reason, iso(ctx.now()));
+    const allowedFlag = allowed ? 1 : 0;
+    const recordedAt = iso(ctx.now());
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO quota_jobs (job_id, person, job_type, day, allowed, reason, at) VALUES (${jobId}, ${person}, ${jobType}, ${day}, ${allowedFlag}, ${reason}, ${recordedAt})`;
+      }),
+    );
     appendAudit(ctx.db, { at: iso(ctx.now()), actor: "internal:dispatcher", op: "quota.consume", object: `job:${jobId}`, new_state: allowed ? "allowed" : "denied", reason, request_id: requestId, data: { person, job_type: jobType } });
     return { job_id: jobId, allowed, reason, remaining: Math.max(0, quotaPerDay - used()) };
   });
@@ -617,19 +981,70 @@ export function verifyLease(ctx: Ctx, q: { lease?: string; holder?: string; find
   if (!l) return { lease: q.lease, valid: false, reason: "unknown-lease" };
   const now = ctx.now();
   const grace = (l.state === "expired" || (l.state === "released" && l.release_reason === "submitted")) && inGrace(ctx, l, now);
-  let valid = l.state === "active" || l.state === "fulfilled" || grace;
+  const submittedBeforeExpiry =
+    !grace &&
+    (l.state === "expired" || (l.state === "released" && l.release_reason === "submitted")) &&
+    runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM prs WHERE lease = ${l.id} AND author = ${l.holder} AND state IN ('open', 'closed')
+          UNION
+          SELECT 1 AS x FROM submissions WHERE lease = ${l.id}
+          LIMIT 1`;
+        return rows.length > 0;
+      }),
+    );
+  const effectiveGrace = grace || submittedBeforeExpiry;
+  let valid = l.state === "active" || l.state === "fulfilled" || effectiveGrace;
   let reason = valid ? "ok" : `lease-${l.state}`;
   if (valid && q.holder && Number(q.holder) !== l.holder) {
     valid = false;
     reason = "holder-mismatch";
   }
-  const reserved = all<{ id: string }>(ctx.db, "SELECT id FROM lease_ids WHERE lease = ?", l.id).map((r) => r.id);
+  const { reserved, holderTier, holderSuspended, holderReserved, subject, subjectRound } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const taskRows = yield* sql<{ subject: string | null; subject_round: number | null }>`SELECT subject, subject_round FROM tasks WHERE id = ${l.task}`;
+      const leaseIds = yield* sql<{ id: string }>`SELECT id FROM lease_ids WHERE lease = ${l.id}`;
+      const people = yield* sql<{ tier: string; suspended_reason: string | null }>`SELECT tier, suspended_reason FROM people WHERE id = ${l.holder}`;
+      // Issue 1166: the gate checks that each new record's ID was reserved to this lease or its holder.
+      const holderIds = yield* sql<{ id: string }>`SELECT id FROM lease_ids WHERE person = ${l.holder} ORDER BY id`;
+      return {
+        reserved: leaseIds.map((r) => r.id),
+        holderTier: people[0]?.tier ?? "T0",
+        holderSuspended: Boolean(people[0]?.suspended_reason),
+        holderReserved: holderIds.map((r) => r.id),
+        subject: taskRows[0]?.subject ?? null,
+        subjectRound: taskRows[0]?.subject_round ?? null,
+      };
+    }),
+  );
+  if (valid && holderSuspended) {
+    valid = false;
+    reason = "holder-suspended";
+  }
   if (valid && q.finding && !reserved.includes(q.finding)) {
     valid = false;
     reason = "finding-id-not-reserved";
   }
-  const holderTier = get<{ tier: string }>(ctx.db, "SELECT tier FROM people WHERE id = ?", l.holder)?.tier ?? "T0";
-  // Issue 1166: the gate checks that each new record's ID was reserved to this lease or its holder.
-  const holderReserved = all<{ id: string }>(ctx.db, "SELECT id FROM lease_ids WHERE person = ? ORDER BY id", l.holder).map((r) => r.id);
-  return { lease: l.id, valid, reason, state: l.state, in_grace: grace, holder: l.holder, holder_tier: holderTier, kind: l.kind, task: l.task, reserved_ids: reserved, holder_reserved_ids: holderReserved };
+  return { lease: l.id, valid, reason, state: l.state, in_grace: effectiveGrace, holder: l.holder, holder_tier: holderTier, kind: l.kind, task: l.task, reserved_ids: reserved, holder_reserved_ids: holderReserved, subject, subject_round: subjectRound };
+}
+
+/** Issue #36053: IDs reserved to a person under any lease or none (`POST /api/v1/ids/reserve`), for lease-free PRs. */
+export function heldIds(ctx: Ctx, q: { holder?: string }): HeldIdsResult {
+  const holder = Number(q.holder);
+  if (!q.holder || !/^\d+$/.test(q.holder) || !Number.isSafeInteger(holder) || holder <= 0) {
+    throw new ApiError("invalid-input", "holder");
+  }
+  const reserved = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ id: string }>`SELECT id FROM lease_ids WHERE person = ${holder} ORDER BY id`;
+      return rows.map((r) => r.id);
+    }),
+  );
+  return { holder, reserved_ids: reserved };
 }

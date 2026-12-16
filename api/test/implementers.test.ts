@@ -2,9 +2,9 @@
 // All IDs here are synthetic (7_000_00x); no real person's name or ID appears in this file.
 import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { defaultContext, deriveFinding, isEnvelope, loadRepo } from "@shrincs/checker";
+import { defaultContext, deriveFinding, isEnvelope } from "@shrincs/checker";
 import { makeCtx } from "../src/context.ts";
 import { openDb } from "../src/db.ts";
 import { eligibleFor, peekFirstTask } from "../src/leases.ts";
@@ -13,6 +13,8 @@ import { exportData, rebuildFromAudit } from "../src/snapshot.ts";
 import { taskRow } from "../src/tasks.ts";
 import { defaultConfig } from "../src/context.ts";
 import { AGENT, FIXTURE, POLICY, REAL_ROOT, makeEnv, type TestEnv } from "./helpers.ts";
+
+const CONTENT = resolve(REAL_ROOT, "tests", "fixtures", "content");
 
 const IMPL = 7_000_001;
 const OTHER_IMPL = 7_000_002;
@@ -267,7 +269,7 @@ describe("implementers may not (each proved)", () => {
     expect(isConflicted(env.ctx, p)).toBe(true);
     expect(eligibleFor(env.ctx, p, review, cap, { probation: false, conflicted: isConflicted(env.ctx, p) })).toEqual({ ok: false, reason: "conflict" });
     // Checker side: the same roster marks them conflicted, so their verdicts are excluded from quorum.
-    const repo = loadRepo(REAL_ROOT);
+    const repo = structuredClone(env.ctx.repo!);
     repo.governance.implementers = [{ id: IMPL, login: "x", scope: ["bip"], affiliation: "x", granted_by: "x", granted_at: "2000-01-01", expires: "2999-01-01" }];
     expect(defaultContext(POLICY, repo).people(IMPL).conflicted).toBe(true);
     expect(defaultContext(POLICY, repo).people(PLAIN).conflicted).toBe(false);
@@ -317,7 +319,7 @@ describe("implementers may not (each proved)", () => {
 
 describe("same time, same data", () => {
   it("implementer read routes return the same bytes to anyone, and only data already public", async () => {
-    const env = makeEnv({ root: REAL_ROOT });
+    const env = makeEnv({ root: CONTENT });
     roster(env);
     env.ctx.governance.maintainers = [{ id: 1, login: "maint", since: "2026-12-01", reason: "test", granted_by: "test" }];
     const t = await env.signIn(IMPL, `impl${IMPL}`);
@@ -357,7 +359,8 @@ describe("same time, same data", () => {
     expect(watch.items.some((i: any) => i.kind === "implementer-context")).toBe(true);
     const rss = await (await env.req("GET", "/api/v1/implementer/watch?scope=bip-impl&format=rss")).text();
     expect(rss).toContain("<rss");
-    expect(rss).toContain("FND-000004");
+    // RSS keeps only the newest 200 items, so old findings like FND-000004 age off as main grows.
+    expect(rss).toContain(watch.items[0].id);
     expect((await env.req("GET", "/api/v1/implementer/watch?scope=Bad Scope")).status).toBe(400);
     // No private fields anywhere in these responses.
     for (const r of routes) expect(await (await env.req("GET", r)).text()).not.toMatch(/"(email|addr_hash|address|capability|reservation)"/);
@@ -464,7 +467,7 @@ it("no reserved person's identity is committed: tests use synthetic IDs only", (
 
 describe("MCP get carries the implementer section", () => {
   it("one boundary per response, labelled, only when entries exist", async () => {
-    const env = makeEnv({ root: REAL_ROOT });
+    const env = makeEnv({ root: CONTENT });
     roster(env);
     const t = await env.signIn(IMPL, `impl${IMPL}`);
     const H = { accept: "application/json, text/event-stream", "content-type": "application/json", "mcp-protocol-version": "2025-06-18", "x-forwarded-for": "198.51.100.40" };

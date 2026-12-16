@@ -1,21 +1,24 @@
 // Production entry point: `bun api/src/server.ts`. Configuration via environment (see api/README.md).
 import { Clock, ConfigProvider, Console, Deferred, Effect, Redacted } from "effect";
+import { SqlClient } from "effect/sql";
 import { loadApiConfig } from "./api-config.ts";
-import { startApiWorkers } from "./api-workers.ts";
-import { createApp } from "./app.ts";
-import { asyncLambdaInvoker, dispatchReviews, resettle } from "./autoreview.ts";
-import { ContentSync, GitHubContentFetcher } from "./contentsync.ts";
-import { type Db, openDb } from "./db.ts";
-import { HttpGitHubClient } from "./github.ts";
-import { BrokerIssueFiler, brokerReadToken, lambdaInvoker } from "./issuefiler.ts";
+import { dispatchReviews, resettle } from "./autoreview.ts";
+import { type Db } from "./db.ts";
+import { BrokerIssueFiler, brokerReadToken } from "./issuefiler.ts";
+import { applyWorkerOutageGrace } from "./leases.ts";
+import { GitHubPullReader, PR_RECONCILE, reconcilePrsEffect, type CheckedAt } from "./pr-reconcile.ts";
+import { ServerRuntime } from "./server-runtime.ts";
 import { exportData } from "./snapshot.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { systemClock } from "./util.ts";
 
-// Answer /healthz outside the app's rate limits (ADR 5013).
-function healthz(db: Db): Response {
+const healthzProbe = Effect.flatMap(SqlClient.SqlClient, (sql) => sql`SELECT 1`);
+
+/** Probes SQLite readiness for `/healthz` outside the app's rate limits (ADR 5013). */
+export function healthz(db: Db): Response {
   let ok = true;
   try {
-    db.prepare("SELECT 1").get();
+    runSqlRead(db, healthzProbe);
   } catch {
     ok = false;
   }
@@ -24,10 +27,19 @@ function healthz(db: Db): Response {
 
 /** Run the API until shutdown, releasing acquired resources even when startup fails. */
 export const serveApi = Effect.gen(function* () {
+  const runtime = yield* ServerRuntime.Service;
+  const sink = yield* Console.Console;
+  const logShutdownMessage = (message: string) => {
+    try {
+      sink.log(message);
+    } catch {
+      // A broken console must not change the server exit cause or escape a signal handler.
+    }
+  };
   // Register first so repeated signals stay handled through the last resource release.
   const signal = yield* Deferred.make<string>();
   const onTerm = () => {
-    if (!Deferred.doneUnsafe(signal, Effect.succeed("SIGTERM"))) console.log("ignoring duplicate SIGTERM during shutdown");
+    if (!Deferred.doneUnsafe(signal, Effect.succeed("SIGTERM"))) logShutdownMessage("ignoring duplicate SIGTERM during shutdown");
   };
   const onInt = () => { Deferred.doneUnsafe(signal, Effect.succeed("SIGINT")); };
   yield* Effect.acquireRelease(Effect.sync(() => {
@@ -39,32 +51,43 @@ export const serveApi = Effect.gen(function* () {
   }));
   const settings = yield* loadApiConfig;
   const { config, repoRoot, contentSync: sync, exportDir, hostname, port } = settings;
-  const logShutdown = Deferred.await(signal).pipe(Effect.flatMap((name) => Console.log(`task api shutting down (${name})`)));
+  const logShutdown = Deferred.await(signal).pipe(Effect.map((name) => logShutdownMessage(`task api shutting down (${name})`)));
   if (yield* Deferred.isDone(signal)) return yield* logShutdown;
   // On forced exit, unfinished promises may still use both the app and SQLite.
   let retained = false;
   const retainResources = () => { retained = true; };
   const db = yield* Effect.acquireRelease(
-    Effect.sync(() => openDb(settings.dbPath)),
-    (db) => retained ? Effect.void : Effect.try(() => db.close()).pipe(Effect.ignore),
+    Effect.sync(() => runtime.openDb(settings.dbPath)),
+    (db) => retained ? Effect.void : Effect.try(() => db.close()).pipe(
+      Effect.catch(() => Effect.sync(() => logShutdownMessage("ALERT api-shutdown-failed: database close failed"))),
+    ),
   );
-  // One broker client serves both reads and issue filing. A fixed read token takes precedence.
+  // One Lambda invoker serves broker-reporter (reads + issue filing).
   const broker = settings.broker.functionName
-    ? { name: settings.broker.functionName, invoker: yield* Effect.tryPromise(() => lambdaInvoker()) }
+    ? { name: settings.broker.functionName, invoker: yield* Effect.tryPromise(() => runtime.lambdaInvoker()) }
     : null;
   const readCredential = (settings.githubReadToken && Redacted.value(settings.githubReadToken)) ||
     (broker ? brokerReadToken(broker.invoker, broker.name) : null);
-  const github = new HttpGitHubClient(
+  const github = runtime.createGitHubClient(
     Redacted.value(settings.githubClientId), Redacted.value(settings.githubClientSecret),
     `${config.siteOrigin}/auth/github/callback`, readCredential,
   );
   // Startup import settles findings. It must see the same review gate as later content syncs.
+  // Wire worker hook and content-sync handles up front so `ctx` is never mutated after `createApp`.
+  let reviewHooks: { onResult: () => void; scheduleResettle: (id: string) => void } | undefined;
+  let contentSync: ReturnType<typeof runtime.createContentSync> | undefined;
   const autoReview = settings.autoReview
-    ? { ...settings.autoReview, invoke: yield* Effect.tryPromise(() => asyncLambdaInvoker()) }
+    ? {
+      ...settings.autoReview,
+      invoke: yield* Effect.tryPromise(() => runtime.asyncLambdaInvoker()),
+      onResult: () => { reviewHooks?.onResult(); },
+      scheduleResettle: (id: string) => { reviewHooks?.scheduleResettle(id); },
+    }
     : undefined;
+  const pullReader = readCredential ? new GitHubPullReader(config.contentRepo, readCredential) : undefined;
   const { app, sweep, ctx } = yield* Effect.acquireRelease(
-    Effect.sync(() => createApp({
-      db, clock: systemClock, github, autoReview, repoRoot, config,
+    Effect.sync(() => runtime.createApp({
+      db, clock: systemClock, github, autoReview, pullReader, repoRoot, config,
       secrets: {
         internalHmacKey: Redacted.value(settings.internalHmacKey),
         addressHashKey: Redacted.value(settings.addressHashKey),
@@ -74,12 +97,14 @@ export const serveApi = Effect.gen(function* () {
         ? new BrokerIssueFiler(broker.invoker, broker.name, config.contentRepo)
         : undefined,
       issueFilerAbsence: settings.broker.issueFilerAbsence,
+      bootSha: sync?.boot.sha ?? null,
+      contentSync: sync ? { trigger: (sha) => contentSync ? contentSync.trigger(sha) : { scheduled: true, sha: sha ?? null } } : undefined,
     })),
     ({ app }) => retained ? Effect.void : Effect.tryPromise(() => app.dispose()).pipe(
       Effect.timeout("1 second"),
       Effect.catch(() => {
         retainResources();
-        return Console.log("ALERT api-shutdown-failed: app disposal did not complete");
+        return Effect.sync(() => logShutdownMessage("ALERT api-shutdown-failed: app disposal did not complete"));
       }),
     ),
   );
@@ -87,34 +112,52 @@ export const serveApi = Effect.gen(function* () {
   yield* Effect.tryPromise(app.ready);
   // A signal during startup must unwind acquired resources without binding or polling.
   if (yield* Deferred.isDone(signal)) return yield* logShutdown;
-  const contentSync = sync ? new ContentSync(ctx, {
+  contentSync = sync ? runtime.createContentSync(ctx, {
     clock: yield* Clock.Clock,
     stateDir: sync.stateDir,
-    fetcher: new GitHubContentFetcher(config.contentRepo, readCredential),
+    fetcher: runtime.createContentFetcher(config.contentRepo, readCredential),
     minGapMs: sync.minGapMs,
   }, sync.boot) : undefined;
-  if (contentSync) ctx.contentSync = contentSync;
+  const pullsChecked: CheckedAt = new Map();
+  // The worker's first sweep tick comes one interval after start, but next/claim/heartbeat sweep on demand.
+  // Extend the leases for the downtime before listening so no request expires them without the grace (#28884).
+  // This stamps worker_sweep_at and assumes listen follows: in a fast crash loop after this point (bind or worker
+  // start failure) later attempts see a gap under 3 minutes, so only the first one's 15-minute recovery window
+  // applies. Fail-open on purpose: a failure alerts and the server still listens; the first 30 s tick retries it,
+  // and requests in between sweep without the grace. A failing grace transaction usually means SQLite is broken.
+  yield* Effect.try(() => applyWorkerOutageGrace(ctx)).pipe(
+    Effect.catch(() => Effect.sync(() => logShutdownMessage('ALERT api-worker-failed {"stage":"outage-grace","error":"failure"}'))),
+  );
   let boundPort = port;
-  yield* startApiWorkers({
+  yield* runtime.startApiWorkers({
     fetch: async (r) => new URL(r.url).pathname === "/healthz" && (r.method === "GET" || r.method === "HEAD") ? healthz(db) : app.fetch(r),
+    // Deliberate: SIGTERM cancels pre-write I/O (body reads, GitHub calls) at once instead of at the 8 s drain deadline.
+    // Writes run uninterruptibly through their last SQLite write and clients retry with idempotency keys, so an early
+    // 503 is safe and keeps deploys well under the shutdown budget (server-runtime / server-lifecycle tests pin this).
     onShutdown: app.abortRequests,
     retainResources,
     // Keep idleTimeout above two sequential GitHub calls (2 × GITHUB_TIMEOUT_MS) so Bun doesn't drop sockets before 503.
     listen: (fetch, hooks) => {
-      if (ctx.autoReview) Object.assign(ctx.autoReview, hooks);
-      const server = Bun.serve({
+      reviewHooks = hooks;
+      const server = runtime.serve({
         port, hostname, maxRequestBodySize: 512 * 1024, idleTimeout: 30,
         fetch,
       });
       boundPort = server.port;
       return server;
     },
-    sweep,
+    sweep: () => {
+      applyWorkerOutageGrace(ctx);
+      return sweep();
+    },
     dispatch: ctx.autoReview ? (shutdown) => dispatchReviews(ctx, shutdown) : undefined,
     resettle: ctx.autoReview ? (id) => resettle(ctx, id) : undefined,
     contentSync,
     contentIntervalSeconds: sync?.intervalSeconds,
     exportData: exportDir ? () => exportData(ctx, exportDir) : undefined,
+    // Needs a GitHub read credential: anonymous reads are too few to spend here.
+    reconcilePrs: pullReader ? (shutdown) => reconcilePrsEffect(ctx, pullReader, pullsChecked, shutdown) : undefined,
+    reconcileIntervalSeconds: PR_RECONCILE.intervalSeconds,
   });
   yield* Console.log(`task api listening on ${hostname}:${boundPort}`);
   yield* logShutdown;
@@ -123,8 +166,11 @@ export const serveApi = Effect.gen(function* () {
 if (import.meta.main) {
   // Explicit empty overrides differ from absent keys (notably MINISIGN_PUBKEY).
   const provider = ConfigProvider.fromEnv({ preserveEmptyStrings: true });
-  await Effect.runPromise(Effect.provideService(serveApi, ConfigProvider.ConfigProvider, provider));
+  await Effect.runPromise(
+    serveApi.pipe(
+      Effect.provide(ServerRuntime.layer),
+      Effect.provideService(ConfigProvider.ConfigProvider, provider),
+    ),
+  );
   process.exit(0);
 }
-
-declare const Bun: { serve(o: { port: number; hostname: string; fetch: (r: Request) => Response | Promise<Response>; maxRequestBodySize: number; idleTimeout?: number }): { port: number; stop(closeActiveConnections?: boolean): void | Promise<void> } };

@@ -47,9 +47,9 @@ describe("sign-in standing (ADR 0019)", () => {
     expect(r.missing_requirements).toEqual([{ requirement: "account_age_days", current: 30, required: 90 }]);
   });
 
-  it("account age is the only gate: an old account with no public contributions is eligible (tiers-3, kept by tiers-5)", async () => {
+  it("account age is the only gate: an old account with no public contributions is eligible (tiers-3, kept by tiers-7)", async () => {
     const env = makeEnv();
-    expect(POLICY.tiers.version).toBe("tiers-5");
+    expect(POLICY.tiers.version).toBe("tiers-7");
     expect(POLICY.tiers.entry_bar).toMatchObject({ account_age_days: 90 });
     const r = await poll(env, 7030, "quiet", { ageDays: 4000, contributions: 0 });
     expect(r).toMatchObject({ tier: "T1", eligible: true, tier_source: "computed", missing_requirements: [] });
@@ -103,11 +103,18 @@ describe("sign-in standing (ADR 0019)", () => {
     expect(all<{ tier: string }>(env.ctx.db, "SELECT tier FROM people WHERE id = 7051")).toEqual([{ tier: "T1" }]);
   });
 
-  it("recheck_after is the next UTC midnight once today's recheck is used", async () => {
+  it("recheck_after stays null until recheck_per_day is exhausted, then returns next UTC midnight (#37442)", async () => {
     const env = makeEnv();
+    const limit = Number(POLICY.tiers.recheck_per_day);
+    expect(limit).toBe(10);
     const r = await poll(env, 7003, "waiting", { ageDays: 10, contributions: 1 });
-    const rc = (await (await env.req("POST", "/api/v1/auth/recheck-tier", { token: r.access_token })).json()) as Record<string, any>;
-    expect(rc).toMatchObject({ tier: "T0", eligible: false, recheck_after: "2026-12-11T00:00:00.000Z" });
+    for (let i = 1; i < limit; i++) {
+      const rc = (await (await env.req("POST", "/api/v1/auth/recheck-tier", { token: r.access_token })).json()) as Record<string, any>;
+      expect(rc).toMatchObject({ tier: "T0", eligible: false, recheck_after: null });
+    }
+    expect((await me(env, r.access_token)).recheck_after).toBeNull();
+    const last = (await (await env.req("POST", "/api/v1/auth/recheck-tier", { token: r.access_token })).json()) as Record<string, any>;
+    expect(last).toMatchObject({ tier: "T0", eligible: false, recheck_after: "2026-12-11T00:00:00.000Z" });
     expect((await me(env, r.access_token)).recheck_after).toBe("2026-12-11T00:00:00.000Z");
     env.clock.advance(13 * HOUR);
     expect((await me(env, r.access_token)).recheck_after).toBeNull();

@@ -1,14 +1,16 @@
 // Read-only index over the API's last import of main (ctx.repo) for the MCP server (ADR 0029).
 // No second data path: records come from the same RepoContent the API imported at start/after each merge, and tasks
 // from the same DB rows the public /tasks route serves. Built once per imported repo object and cached.
-import { designationLookup, designationRow, publicDesignation } from "../autoreview.ts";
+import { designationLookup, publicDesignation, type DesignationRow } from "../autoreview.ts";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
-  deriveAll, deriveFollowUps, defaultContext, tokens, type DerivedLead, type FindingOutcome, type Link, type PinRef, type RepoContent,
+  buildKnowledgeAtlas, deriveAll, deriveFollowUps, defaultContext, type DerivedLead, type FindingOutcome, type KnowledgeAtlas, type Link, type PinRef, type RepoContent,
 } from "@shrincs/checker";
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
 import type { Ctx } from "../context.ts";
-import { get } from "../db.ts";
+import { runSqlRead } from "../sqlite-reads.ts";
 import { escalationClosedLookup } from "../tasks.ts";
 
 /** Kinds the MCP tools filter on. `node` covers the curated graph (SPC, CON, COD, IMP, QST, EXP, PRF, TVS, ADP). */
@@ -37,9 +39,6 @@ export interface Entry {
   trusted: boolean;
   /** Extra structured, non-prose fields safe to return as is (enums, IDs, numbers). */
   facts: Record<string, unknown>;
-  /** Token set for search. */
-  tok: Set<string>;
-  titleTok: Set<string>;
 }
 
 export interface SpecVersions {
@@ -55,6 +54,7 @@ export interface Corpus {
   incoming: Map<string, Set<string>>;
   outcomes: Map<string, FindingOutcome>;
   followUps: DerivedLead[];
+  atlas: KnowledgeAtlas;
   baselineCurrent: string;
   baselines: string[];
   specVersions: Record<string, SpecVersions>;
@@ -62,9 +62,28 @@ export interface Corpus {
   builtAt: string;
 }
 
+interface StaticCorpus {
+  entries: Map<string, Entry>;
+  incoming: Map<string, Set<string>>;
+  followUps: DerivedLead[];
+  baselines: string[];
+  specVersions: Record<string, SpecVersions>;
+  lastUpdated: string;
+}
+
+const staticCache = new WeakMap<RepoContent, StaticCorpus>();
 const cache = new WeakMap<RepoContent, { c: Corpus; dver: string }>();
 function designationVersion(ctx: Ctx): string {
-  const r = get<{ n: number; m: string | null; c: string | null }>(ctx.db, "SELECT COUNT(*) AS n, MAX(at) AS m, MAX(confirmed_at) AS c FROM designations");
+  const r = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [row] = yield* sql<{ n: number; m: string | null; c: string | null }>`
+        SELECT COUNT(*) AS n, MAX(at) AS m, MAX(confirmed_at) AS c FROM designations
+      `;
+      return row;
+    }),
+  );
   return `${r?.n ?? 0}:${r?.m ?? ""}:${r?.c ?? ""}`;
 }
 
@@ -76,10 +95,9 @@ const date = (v: unknown): string => (typeof v === "string" ? v : v instanceof D
 
 function mk(p: Partial<Entry> & Pick<Entry, "id" | "kind">): Entry {
   const text = p.text ?? {};
-  const all = Object.values(text).join("\n");
   return {
     type: p.kind, path: null, baseline: null, state: null, severity: null, created: "", updated: "", authors: [], targets: [], links: [], pins: [],
-    trusted: false, facts: {}, ...p, text, tok: tokens(`${p.id} ${all}`), titleTok: tokens(text.title ?? ""),
+    trusted: false, facts: {}, ...p, text,
   };
 }
 
@@ -108,29 +126,35 @@ export function corpus(ctx: Ctx): Corpus {
 }
 
 function emptyCorpus(ctx: Ctx): Corpus {
-  return { entries: new Map(), incoming: new Map(), outcomes: new Map(), followUps: [], baselineCurrent: "R0", baselines: [], specVersions: {}, lastUpdated: "", builtAt: ctx.now().toISOString() };
+  const emptyRepo: RepoContent = {
+    root: ctx.repoRoot, baselineCurrent: "R0", pins: [], tasks: [], findings: [], reviews: [], decisions: [], leads: [], graveyard: [], nodes: [], coverage: [], people: [],
+    governance: ctx.governance,
+  };
+  return {
+    entries: new Map(), incoming: new Map(), outcomes: new Map(), followUps: [],
+    atlas: buildKnowledgeAtlas(emptyRepo, { policy: ctx.policy }),
+    baselineCurrent: "R0", baselines: [], specVersions: {}, lastUpdated: "", builtAt: ctx.now().toISOString(),
+  };
 }
 
-function build(ctx: Ctx, repo: RepoContent): Corpus {
+function buildStatic(ctx: Ctx, repo: RepoContent): StaticCorpus {
+  const hit = staticCache.get(repo);
+  if (hit) return hit;
   const entries = new Map<string, Entry>();
   const put = (e: Entry) => {
     if (!entries.has(e.id)) entries.set(e.id, e);
   };
-  const derived = deriveAll(repo, { ...defaultContext(ctx.policy, repo, ctx.now()), designation: designationLookup(ctx), escalationClosed: escalationClosedLookup(ctx, repo) });
-  const outcomes = new Map(derived.findings.map((o) => [o.id, o]));
-
   for (const b of repo.findings) {
     const d = b.finding.data as unknown as Record<string, unknown>;
-    const o = outcomes.get(String(d.id));
     put(mk({
       id: String(d.id), kind: "finding", type: "finding", path: b.finding.path, ...common(d),
-      state: o?.state ?? "intake", severity: o?.verified_severity ?? str(d.claimed_severity),
+      state: "intake", severity: str(d.claimed_severity),
       text: { title: str(d.title), summary: str(d.summary), claim: str(d.claim), body: b.finding.body },
       facts: {
-        finding_type: d.finding_type, claimed_severity: d.claimed_severity, verified_severity: o?.verified_severity ?? null, task: d.task,
-        review_round: o?.review_round ?? 1, reviews: b.reviews.map((r) => r.data.id), decisions: b.decisions.map((x) => x.data.id),
-        evidence: b.evidence, withdrawn: !!b.withdrawal, duplicate_of: o?.duplicate_of ?? null,
-        designation: publicDesignation(designationRow(ctx, String(d.id))),
+        finding_type: d.finding_type, claimed_severity: d.claimed_severity, verified_severity: null, task: d.task,
+        lease: typeof d.lease === "string" && d.lease ? d.lease : null,
+        review_round: 1, reviews: b.reviews.map((r) => r.data.id), decisions: b.decisions.map((x) => x.data.id),
+        evidence: b.evidence, withdrawn: !!b.withdrawal, duplicate_of: null, designation: null,
       },
     }));
     for (const r of b.reviews) putReview(r.data as unknown as Record<string, unknown>, r.path, r.body);
@@ -170,8 +194,7 @@ function build(ctx: Ctx, repo: RepoContent): Corpus {
       id: f.id, kind: "follow-up", type: "follow-up", path: f.source_path, created: f.created, updated: f.created, authors: f.credited, targets: f.targets,
       state: f.state, severity: f.severity_guess, links: [{ type: "derived-from", target: f.source }],
       text: { title: f.title, question: f.question, why: f.why },
-      // ADR 0033: the open auto task (lead-research, claimable by anyone but the asker) and the asker credit.
-      facts: { source: f.source, suggested_kind: f.suggested_kind, promoted_to: f.promoted_to, points: 0, task: followUpTask(ctx, f.id), asker_credit_centipoints: Number((ctx.policy.points as Record<string, unknown>).follow_up_credit ?? 0) },
+      facts: { source: f.source, suggested_kind: f.suggested_kind, promoted_to: f.promoted_to, points: 0, task: null, asker_credit_centipoints: Number((ctx.policy.points as Record<string, unknown>).follow_up_credit ?? 0) },
     }));
   }
   for (const g of repo.graveyard) {
@@ -180,13 +203,7 @@ function build(ctx: Ctx, repo: RepoContent): Corpus {
       id: String(d.id), kind: "graveyard", type: "graveyard", path: g.path, ...common(d), targets: [str(d.subject), ...strs(d.targets)].filter(Boolean),
       state: str(d.kind) || null,
       text: { title: str(d.title), summary: str(d.summary), what_was_tried: str(d.what_was_tried), where_it_broke: str(d.where_it_broke), reusable_parts: str(d.reusable_parts), body: g.body },
-      facts: { graveyard_kind: d.kind, reason_code: d.reason_code, subject: d.subject },
-    }));
-  }
-  for (const g of derived.graveyard.filter((x) => x.derived)) {
-    put(mk({
-      id: g.id, kind: "graveyard", type: "graveyard", created: g.at.slice(0, 10), updated: g.at.slice(0, 10), authors: g.authors, targets: [g.subject],
-      state: g.kind, text: { summary: g.summary }, facts: { graveyard_kind: g.kind, reason_code: g.reason_code, subject: g.subject, derived: true },
+      facts: { graveyard_kind: d.kind, reason_code: d.reason_code, subject: d.subject, lease: typeof d.lease === "string" && d.lease ? d.lease : null },
     }));
   }
   for (const cv of repo.coverage) {
@@ -210,9 +227,9 @@ function build(ctx: Ctx, repo: RepoContent): Corpus {
   for (const n of repo.nodes) {
     const d = n.data as unknown as Record<string, unknown>;
     put(mk({
-      id: String(d.id), kind: "node", type: str(d.type) || "node", path: n.path, ...common(d), state: derived.nodes[String(d.id)] ?? null,
+      id: String(d.id), kind: "node", type: str(d.type) || "node", path: n.path, ...common(d), state: null,
       text: { title: str(d.title), summary: str(d.summary), body: n.body },
-      facts: { designation: publicDesignation(designationRow(ctx, String(d.id))) },
+      facts: { designation: null },
     }));
   }
   for (const p of repo.pins) {
@@ -257,26 +274,158 @@ function build(ctx: Ctx, repo: RepoContent): Corpus {
       }
     }
   }
-  return { entries, incoming, outcomes, followUps, baselineCurrent: repo.baselineCurrent, baselines, specVersions, lastUpdated, builtAt: ctx.now().toISOString() };
+  const built: StaticCorpus = { entries, incoming, followUps, baselines, specVersions, lastUpdated };
+  staticCache.set(repo, built);
+  return built;
 }
+
+function build(ctx: Ctx, repo: RepoContent): Corpus {
+  const base = buildStatic(ctx, repo);
+  const entries = new Map(base.entries);
+  const incoming = new Map<string, Set<string>>();
+  for (const [k, s] of base.incoming) incoming.set(k, new Set(s));
+
+  const derived = deriveAll(repo, { ...defaultContext(ctx.policy, repo, ctx.now()), designation: designationLookup(ctx), escalationClosed: escalationClosedLookup(ctx, repo) });
+  const outcomes = new Map(derived.findings.map((o) => [o.id, o]));
+
+  // Bulk-fetch synthetic follow-up tasks, repo task states, and designations in three SQLite queries instead of N+1 per-record queries.
+  const fuTaskBySubject = new Map<string, { id: string; state: string }>();
+  try {
+    const rows = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<{ id: string; base_state: string; subject: string | null; synthetic: number }>`
+          SELECT id, base_state, subject, synthetic FROM tasks WHERE synthetic = 0 OR (synthetic = 1 AND kind = 'lead-research' AND subject IS NOT NULL)
+        `;
+      }),
+    );
+    for (const row of rows) {
+      if (row.synthetic === 1 && row.subject) {
+        fuTaskBySubject.set(row.subject, { id: row.id, state: row.base_state });
+      } else if (row.synthetic === 0) {
+        const prevTask = entries.get(row.id);
+        if (prevTask && prevTask.kind === "task" && prevTask.state !== row.base_state) {
+          entries.set(row.id, { ...prevTask, state: row.base_state });
+        }
+      }
+    }
+  } catch {
+    // empty/uninitialized db fallback
+  }
+
+  const designationByObject = new Map<string, DesignationRow>();
+  try {
+    const rows = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<DesignationRow>`SELECT * FROM designations`;
+      }),
+    );
+    for (const row of rows) {
+      designationByObject.set(row.object, row);
+    }
+  } catch {
+    // empty/uninitialized db fallback
+  }
+
+  for (const b of repo.findings) {
+    const id = String(b.finding.data.id);
+    const prev = entries.get(id);
+    if (!prev) continue;
+    const o = outcomes.get(id);
+    entries.set(id, {
+      ...prev,
+      state: o?.state ?? "intake",
+      severity: o?.verified_severity ?? str(b.finding.data.claimed_severity),
+      facts: {
+        ...prev.facts,
+        verified_severity: o?.verified_severity ?? null,
+        review_round: o?.review_round ?? 1,
+        duplicate_of: o?.duplicate_of ?? null,
+        designation: publicDesignation(designationByObject.get(id)),
+      },
+    });
+  }
+  for (const f of base.followUps) {
+    const prev = entries.get(f.id);
+    if (!prev) continue;
+    const task = fuTaskBySubject.get(f.id) ?? null;
+    if (prev.facts.task !== task) entries.set(f.id, { ...prev, facts: { ...prev.facts, task } });
+  }
+  for (const n of repo.nodes) {
+    const id = String(n.data.id);
+    const prev = entries.get(id);
+    if (!prev) continue;
+    entries.set(id, {
+      ...prev,
+      state: derived.nodes[id] ?? null,
+      facts: { ...prev.facts, designation: publicDesignation(designationByObject.get(id)) },
+    });
+  }
+  for (const g of derived.graveyard.filter((x) => x.derived)) {
+    if (entries.has(g.id)) continue;
+    const e = mk({
+      id: g.id, kind: "graveyard", type: "graveyard", created: g.at.slice(0, 10), updated: g.at.slice(0, 10), authors: g.authors, targets: [g.subject],
+      state: g.kind, text: { summary: g.summary }, facts: { graveyard_kind: g.kind, reason_code: g.reason_code, subject: g.subject, derived: true },
+    });
+    entries.set(e.id, e);
+    for (const t of e.targets) {
+      let s = incoming.get(t);
+      if (!s) incoming.set(t, (s = new Set()));
+      s.add(e.id);
+    }
+  }
+
+  const atlas = buildKnowledgeAtlas(repo, {
+    policy: ctx.policy,
+    outcomes: derived.findings,
+    nodeStatuses: derived.nodes,
+    followUps: base.followUps,
+  });
+  return {
+    entries, incoming, outcomes, followUps: base.followUps, atlas,
+    baselineCurrent: repo.baselineCurrent, baselines: base.baselines, specVersions: base.specVersions,
+    lastUpdated: base.lastUpdated, builtAt: ctx.now().toISOString(),
+  };
+}
+
+function isWordChar(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 97 && code <= 122);
+}
+
+/** True when `tok` (lowercase ASCII/alnum token) occurs as a standalone word in `lower`. */
+function hasWord(lower: string, tok: string): boolean {
+  let pos = lower.indexOf(tok);
+  while (pos >= 0) {
+    const leftOk = pos === 0 || !isWordChar(lower.charCodeAt(pos - 1));
+    const end = pos + tok.length;
+    const rightOk = end === lower.length || !isWordChar(lower.charCodeAt(end));
+    if (leftOk && rightOk) return true;
+    pos = lower.indexOf(tok, pos + 1);
+  }
+  return false;
+}
+
+/**
+ * Query tokens scored per entry. Each token is a full scan of every entry's text on the shared event loop, and the
+ * MCP tools are unauthenticated: 250 distinct 3-letter words in a `context_pack` question took 6.5 s per call.
+ */
+export const MAX_QUERY_TOKENS = 16;
 
 /** Score an entry against a query token set (title hits weigh 3, other text 1; exact ID match wins). */
 export function score(e: Entry, q: Set<string>, raw: string): number {
   if (raw && e.id.toLowerCase() === raw.toLowerCase()) return 1000;
+  if (q.size === 0) return 0;
+  const lowerTitle = (e.text.title ?? "").toLowerCase();
+  const lowerAll = `${e.id} ${Object.values(e.text).join("\n")}`.toLowerCase();
   let s = 0;
+  let n = 0;
   for (const t of q) {
-    if (e.titleTok.has(t)) s += 3;
-    else if (e.tok.has(t)) s += 1;
+    if (++n > MAX_QUERY_TOKENS) break;
+    if (lowerTitle && hasWord(lowerTitle, t)) s += 3;
+    else if (hasWord(lowerAll, t)) s += 1;
   }
   return s;
-}
-
-/** ADR 0033: the synthetic lead-research task created for follow-up `id` on import, if any. */
-function followUpTask(ctx: Ctx, id: string): { id: string; state: string } | null {
-  try {
-    const t = get<{ id: string; base_state: string }>(ctx.db, "SELECT id, base_state FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ?", id);
-    return t ? { id: t.id, state: t.base_state } : null;
-  } catch {
-    return null;
-  }
 }

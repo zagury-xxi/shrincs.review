@@ -3,6 +3,8 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import * as Effect from "effect/Effect";
 import { DELIVERY_ID_RE } from "../../../checker/src/internal-hmac.ts";
+import type { Logger } from "../lib/env.ts";
+import { effectivePrAuthor } from "../lib/github.ts";
 
 export const MAX_BODY_BYTES = 1024 * 1024; // reject bodies over 1 MiB before any other work
 export const BOT_SENDERS = new Set(["shrincs-review-bot[bot]", "shrincs-review-orchestrator[bot]"]);
@@ -14,13 +16,15 @@ export interface IngestRequest {
 
 export type Route = "jobs" | "api" | "hygiene" | SideRoute;
 /** Extra consumers wired by main.ts (ADR 5024): enabled with `IngestDeps.sideRoutes`. */
-export type SideRoute = "merge-queue" | "site-deployer" | "orchestrator";
+export type SideRoute = "merge-queue" | "site-deployer" | "orchestrator" | "train";
 
 export interface SideRouteConfig {
   /** Path of the site workflow whose successful `workflow_run` on the default branch triggers `site-deployer`. */
   siteWorkflowPath: string;
   /** Repository the site workflow runs in (PLATFORM_REPO). */
   platformRepo: string;
+  /** The merge-train queue exists (TRAIN_QUEUE_URL is not `disabled`). Off: no `train` route at all (ADR 5098). */
+  train?: boolean;
 }
 
 export interface NormalizedEvent {
@@ -40,6 +44,8 @@ export interface NormalizedEvent {
     state: string;
     merged: boolean;
     merge_commit_sha: string | null;
+    /** `pull_request.updated_at` (ISO), when the payload has it; orders pushes for the dispatcher's debounce. */
+    updated_at?: string;
   };
   push?: { ref: string; before: string; after: string };
   merge_group?: { head_sha: string; head_ref: string; base_sha?: string; base_ref?: string };
@@ -65,6 +71,11 @@ export interface DedupStore {
   finish(bodyHash: string): Promise<void>;
 }
 
+/** Internal labels only: neither GitHub header is signed. */
+export type FanoutFailure =
+  | { operation: "is-done" | "acquire" | "audit" | "finish" }
+  | { operation: "route-done" | "send" | "mark-route"; route: Route };
+
 export interface IngestDeps {
   webhookSecret: string;
   /**
@@ -75,11 +86,18 @@ export interface IngestDeps {
   send(route: Route, event: NormalizedEvent): Promise<void>;
   /** Body-hash dedup with per-route completion (used by main.ts). */
   dedup?: DedupStore;
+  /** Best-effort warning when an owned delivery lock may have to expire. */
+  logger?: Pick<Logger, "warn">;
+  onFanoutFailure?: (failure: FanoutFailure) => void;
   /**
    * Numeric `sender.id`s of the bot and orchestrator App bot users (BOT_SENDER_IDS, 03 §2.3 D step 2). When set, the
    * label-loop filter matches on these IDs only; when unset it falls back to the bot logins.
    */
   botSenderIds?: ReadonlySet<number>;
+  /** Optional override for fallback bot sender logins (`BOT_SENDER_LOGINS`). */
+  botSenderLogins?: ReadonlySet<string>;
+  /** Optional override for maximum webhook body bytes (`MAX_BODY_BYTES`). */
+  maxBodyBytes?: number;
   /** When set, also route to merge-queue / site-deployer / orchestrator (sideRoutesFor). */
   sideRoutes?: SideRouteConfig;
 }
@@ -124,19 +142,28 @@ export function normalize(eventName: string, delivery: string, p: Json): Normali
   };
   if (eventName === "pull_request" && p.pull_request) {
     const pr = p.pull_request;
+    const headRepo = str(pr.head?.repo?.full_name);
+    const { author_id, author_login } = effectivePrAuthor({
+      targetRepo: ev.repo,
+      user: { id: num(pr.user?.id), login: str(pr.user?.login), type: str(pr.user?.type) },
+      headRepoFullName: headRepo,
+      headRepoOwner: { id: num(pr.head?.repo?.owner?.id), login: str(pr.head?.repo?.owner?.login) },
+    });
     ev.pr = {
       number: num(pr.number) ?? 0,
       head_sha: str(pr.head?.sha) ?? "",
       base_ref: str(pr.base?.ref) ?? "",
       head_ref: str(pr.head?.ref) ?? "",
-      head_repo: str(pr.head?.repo?.full_name),
+      head_repo: headRepo,
       title: str(pr.title) ?? "",
-      author_id: num(pr.user?.id) ?? 0,
-      author_login: str(pr.user?.login) ?? "",
+      author_id,
+      author_login,
       state: str(pr.state) ?? "",
       merged: pr.merged === true,
       merge_commit_sha: str(pr.merge_commit_sha),
     };
+    const updatedAt = str(pr.updated_at);
+    if (updatedAt) ev.pr.updated_at = updatedAt;
   }
   if (eventName === "push") ev.push = { ref: str(p.ref) ?? "", before: str(p.before) ?? "", after: str(p.after) ?? "" };
   if (eventName === "merge_group" && p.merge_group) {
@@ -207,7 +234,20 @@ export function routesFor(eventName: string, action: string | null, p: Json): Ro
 export const SITE_TRIGGERS: readonly string[] = ["push", "schedule", "workflow_dispatch"];
 export const SITE_BRANCH = "main";
 
-/** Extra fan-out for main.ts: merge-queue, site-deployer and the orchestrator event queue (ADR 5024). */
+/** Events that wake the merge train (ADR 5098), by event name and action. */
+const TRAIN_PR_ACTIONS = new Set(["opened", "reopened", "synchronize", "closed", "edited", "labeled", "unlabeled", "ready_for_review", "converted_to_draft"]);
+/** The checks the train reads: the gate, the PR's record-scope job, and GitHub's queue verdict (the hold rule). */
+export const TRAIN_CHECKS: ReadonlySet<string> = new Set(["shrincs-gate", "record-pr", "ci-merge-group"]);
+export const TRAIN_EVENTS: Readonly<Record<string, (action: string | null, p: Json) => boolean>> = {
+  pull_request: (a) => a !== null && TRAIN_PR_ACTIONS.has(a),
+  pull_request_review: (a) => a === "submitted" || a === "dismissed",
+  check_run: (a, p) => a === "completed" && TRAIN_CHECKS.has(str(p.check_run?.name) ?? ""),
+  merge_group: () => true,
+  // The default branch only: merge-queue branches (gh-readonly-queue/*) and other refs move all the time.
+  push: (_a, p) => str(p.ref) !== null && str(p.ref) === `refs/heads/${str(p.repository?.default_branch) ?? ""}`,
+};
+
+/** Extra fan-out for main.ts: merge-queue, site-deployer, the orchestrator event queue (ADR 5024) and the train queue (ADR 5098). */
 export function sideRoutesFor(eventName: string, action: string | null, p: Json, cfg: SideRouteConfig): SideRoute[] {
   const r: SideRoute[] = [];
   // merge-queue re-evaluates when something that gates enqueueing changes.
@@ -229,6 +269,9 @@ export function sideRoutesFor(eventName: string, action: string | null, p: Json,
   // Orchestrator event passes are triggered by new submissions (03 §2.3 C); it debounces itself.
   if (eventName === "pull_request" && (action === "opened" || action === "reopened" || action === "closed")) r.push("orchestrator");
   if ((eventName === "discussion" || eventName === "discussion_comment") && action === "created") r.push("orchestrator");
+  // Merge train (ADR 5098): wake-ups only. The train re-reads GitHub before acting and never trusts a webhook's
+  // conclusion. PR changes and gate results change eligibility; merge groups and pushes drive the hold rule and the tip.
+  if (cfg.train && TRAIN_EVENTS[eventName]?.(action, p)) r.push("train");
   return r;
 }
 
@@ -243,7 +286,8 @@ export function toApiEvent(ev: NormalizedEvent): Record<string, unknown> | null 
 }
 
 export async function ingest(req: IngestRequest, deps: IngestDeps): Promise<IngestResult> {
-  if (Buffer.byteLength(req.body, "utf8") > MAX_BODY_BYTES) return { status: 413, outcome: "too-large" };
+  const maxBytes = deps.maxBodyBytes ?? MAX_BODY_BYTES;
+  if (Buffer.byteLength(req.body, "utf8") > maxBytes) return { status: 413, outcome: "too-large" };
   if (!verifyGithubSignature(deps.webhookSecret, req.body, req.headers["x-hub-signature-256"])) {
     return { status: 401, outcome: "bad-signature" };
   }
@@ -258,7 +302,7 @@ export async function ingest(req: IngestRequest, deps: IngestDeps): Promise<Inge
   }
   const action = str(payload.action);
   // Drop self-triggered label loops early (03 §2.3 D step 2).
-  if ((action === "labeled" || action === "unlabeled") && isBotSender(payload, deps.botSenderIds)) {
+  if ((action === "labeled" || action === "unlabeled") && isBotSender(payload, deps.botSenderIds, deps.botSenderLogins)) {
     return { status: 202, outcome: "ignored-bot-label" };
   }
   const routes: Route[] = routesFor(eventName, action, payload);
@@ -271,12 +315,13 @@ export function bodyHash(body: string): string {
 }
 
 /** Bot label-loop filter: numeric sender IDs when configured, else the bot logins. */
-export function isBotSender(p: Json, ids: ReadonlySet<number> | undefined): boolean {
+export function isBotSender(p: Json, ids: ReadonlySet<number> | undefined, logins?: ReadonlySet<string>): boolean {
   if (ids && ids.size > 0) {
     const id = num(p.sender?.id);
     return id !== null && ids.has(id);
   }
-  return BOT_SENDERS.has(str(p.sender?.login) ?? "");
+  const allowLogins = logins && logins.size > 0 ? logins : BOT_SENDERS;
+  return allowLogins.has(str(p.sender?.login) ?? "");
 }
 
 function deliveryIO<A>(work: () => Promise<A>) {
@@ -288,25 +333,40 @@ const deliverWebhook = Effect.fnUntraced(function* (
 ): Effect.gen.Return<IngestResult, unknown, import("effect/Scope").Scope> {
   const dd = deps.dedup;
   const h = dd ? bodyHash(body) : "";
+  function fanoutIO<A>(failure: FanoutFailure, work: () => Promise<A>) {
+    return deliveryIO(work).pipe(
+      Effect.tapError(() => Effect.try(() => deps.onFanoutFailure?.(failure)).pipe(Effect.ignore)),
+    );
+  }
   if (dd) {
-    if (yield* deliveryIO(() => dd.isDone(h))) return { status: 200, outcome: "duplicate" };
+    if (yield* fanoutIO({ operation: "is-done" }, () => dd.isDone(h))) return { status: 200, outcome: "duplicate" };
     const acquired = yield* Effect.acquireRelease(
-      deliveryIO(() => dd.acquire(h)),
-      (owned) => owned ? Effect.ignore(deliveryIO(() => dd.release(h))) : Effect.void,
+      fanoutIO({ operation: "acquire" }, () => dd.acquire(h)),
+      (owned, exit) => {
+        if (!owned) return Effect.void;
+        // Neither cleanup nor its diagnostic may replace the delivery result.
+        return deliveryIO(() => dd.release(h)).pipe(
+          Effect.catch(() => Effect.try(() => deps.logger?.warn("webhook.lock-release-failed", {
+            fanout: exit._tag === "Success" ? "completed" : "failed",
+            fallback: "lock-expiry",
+          }))),
+          Effect.ignore,
+        );
+      },
     );
     // The reconciler retries once the current holder finishes or expires.
     if (!acquired) return { status: 409, outcome: "in-progress" };
   }
-  const archived = yield* deliveryIO(() => deps.putIfAbsent(`audit/${delivery}`, body));
+  const archived = yield* fanoutIO({ operation: "audit" }, () => deps.putIfAbsent(`audit/${delivery}`, body));
   if (!dd && !archived) return { status: 200, outcome: "duplicate" };
   if (dd || routes.length) {
     const ev = normalize(eventName, delivery, payload);
     for (const route of routes) {
-      if (dd && (yield* deliveryIO(() => dd.routeDone(h, route)))) continue;
-      yield* deliveryIO(() => deps.send(route, ev));
-      if (dd) yield* deliveryIO(() => dd.markRoute(h, route));
+      if (dd && (yield* fanoutIO({ operation: "route-done", route }, () => dd.routeDone(h, route)))) continue;
+      yield* fanoutIO({ operation: "send", route }, () => deps.send(route, ev));
+      if (dd) yield* fanoutIO({ operation: "mark-route", route }, () => dd.markRoute(h, route));
     }
-    if (dd) yield* deliveryIO(() => dd.finish(h));
+    if (dd) yield* fanoutIO({ operation: "finish" }, () => dd.finish(h));
   }
   return routes.length === 0 ? { status: 202, outcome: "ignored-event" } : { status: 202, outcome: "accepted", routes };
 }, Effect.scoped, Effect.uninterruptible);

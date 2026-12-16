@@ -94,13 +94,73 @@ describe("hygiene approvers port", () => {
     await expect(broken.approvers(31, [1102], { author: 1101, commits: [] })).rejects.toThrow(/401/);
   });
 
+  it("fails closed when the people read fails: a co-author named only by login is never dropped", async () => {
+    // The fake API marks exactly the co-authors it is sent as involved, as the real one does.
+    const sent: number[][] = [];
+    const api = {
+      approverInvolvement: async (q: { approvers: number[]; co_authors: number[] }) => {
+        sent.push(q.co_authors);
+        return { approvers: q.approvers.map((user_id) => ({ user_id, tier: "T3", involved: q.co_authors.includes(user_id) })) };
+      },
+    } as unknown as TaskApiClient;
+    const trusted = { sha: "x", policy, governance: { maintainers: [], badges: [], exceptions: [], conflicts: [] } } as unknown as TrustedConfig;
+    const portWith = (people: PeopleCache) => makeTaskApiPort(api, { repo: "shrincsnet/shrincs.review" } as GitHubClient, people, trusted, { delivery: "d-2" } as NormalizedEvent);
+    // 1003 co-authored the PR; the trailer has no noreply ID, so only the people snapshot resolves the login.
+    const commits = [{ message: trailers("Co-authored-by: t3b <t3b@example.org>\n") }];
+
+    const up = new PeopleCache();
+    up.get = async () => new Map<number, SnapshotPerson>([[1002, { id: 1002, login: "t3a", tier: "T3" }], [1003, { id: 1003, login: "t3b", tier: "T3" }]]);
+    const resolved = await portWith(up).approvers(30, [1002, 1003], { author: 1001, commits });
+    expect(resolved.map((a) => [a.user_id, a.involved])).toEqual([[1002, false], [1003, true]]);
+    expect(evaluateGate(taskPr(resolved.map((a) => ({ ...a, maintainer: false }))), policy).reasons).toContain("approval-required");
+
+    // The read fails: the port must fail too (the handler then counts no approval), never answer with 1003 uninvolved.
+    const down = new PeopleCache();
+    down.get = async () => { throw new Error("people snapshot unavailable"); };
+    await expect(portWith(down).approvers(30, [1002, 1003], { author: 1001, commits })).rejects.toThrow(/people snapshot unavailable/);
+    expect(sent).toEqual([[1003]]);
+  });
+
+  it("fails closed when the API answers without a boolean involved: such an approver is involved", async () => {
+    const api = {
+      approverInvolvement: async () => ({
+        approvers: [
+          { user_id: 1002, tier: "T3" },
+          { user_id: 1003, tier: "T3", involved: null },
+          { user_id: 1004, tier: "T3", involved: "false" },
+          { user_id: 1005, tier: "T3", involved: false },
+        ],
+      }),
+    } as unknown as TaskApiClient;
+    const people = new PeopleCache();
+    people.get = async () => new Map<number, SnapshotPerson>();
+    const trusted = { sha: "x", policy, governance: { maintainers: [], badges: [], exceptions: [], conflicts: [] } } as unknown as TrustedConfig;
+    const p = makeTaskApiPort(api, { repo: "shrincsnet/shrincs.review" } as GitHubClient, people, trusted, { delivery: "d-3" } as NormalizedEvent);
+    const r = await p.approvers(30, [1002, 1003, 1004, 1005], { author: 1001, commits: [{ message: trailers() }] });
+    expect(r.map((a) => [a.user_id, a.involved])).toEqual([[1002, true], [1003, true], [1004, true], [1005, false]]);
+    expect(evaluateGate(taskPr(r.map((a) => ({ ...a, maintainer: false }))), policy).reasons).toContain("approval-required");
+  });
+
   it("holders of the lease linked to the PR are involved", async () => {
     const env = makeEnv();
     const t = await person(env, 1201, "holder");
     await person(env, 1202, "author2");
     const l = (await (await env.req("POST", "/api/v1/leases/claim", { token: t, body: { agent: AGENT, task: "unsolicited-finding" } })).json()) as { lease: { id: string } };
     await env.internal("/internal/events", { type: "pr.opened", pr: 32, author: 1202, lease: l.lease.id });
+    // The branch name alone no longer ties someone else's lease to the PR; a submission row does.
+    const at = env.clock.now().toISOString();
+    env.ctx.db.prepare("INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, at, closing) VALUES (?, 32, 'u', 'h', ?, ?, 0)").run(l.lease.id, at, at);
     const r = await port(env).approvers(32, [1201], { author: 1202, commits: [] });
     expect(r[0]?.involved).toBe(true);
+  });
+
+  it("a branch naming another holder's lease does not make that holder involved", async () => {
+    const env = makeEnv();
+    const t = await person(env, 1301, "holder");
+    await person(env, 1302, "author2");
+    const l = (await (await env.req("POST", "/api/v1/leases/claim", { token: t, body: { agent: AGENT, task: "unsolicited-finding" } })).json()) as { lease: { id: string } };
+    await env.internal("/internal/events", { type: "pr.opened", pr: 33, author: 1302, lease: l.lease.id });
+    const r = await port(env).approvers(33, [1301], { author: 1302, commits: [] });
+    expect(r[0]?.involved).toBe(false);
   });
 });

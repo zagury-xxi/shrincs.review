@@ -4,11 +4,15 @@
 // an older one and both stay public. Everything they write is public at once (same time, same data) and is served
 // inside the untrusted envelope (protocol Part 8), labelled "Implementer".
 import { activeImplementers, envelope, type FindingFrontMatter, newBoundary, pinInScope, type Envelope, IMPLEMENTER_SCOPE_RE } from "@shrincs/checker";
+import { Effect, Schema } from "effect";
+import { SqlClient } from "effect/sql";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
-import { all, get, run, tx } from "./db.ts";
+import { tx } from "./db.ts";
 import { lintText } from "./lint.ts";
 import { isMaintainer, personRow, publicImplementer, requirePerson } from "./people.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
 import { ensureSynthetic, liveState, nextId, type SynthSpec, type TaskRow } from "./tasks.ts";
 import { ApiError, iso, parseJson } from "./util.ts";
 
@@ -40,7 +44,7 @@ export interface EntryRow {
 }
 
 /** Implementer entries proper: every kind except questions from the swarm (ADR 0039). */
-export const IMPLEMENTER_ONLY = "kind != 'question'";
+export const IMPLEMENTER_ONLY = "kind != 'question'" as const;
 
 // ---- membership --------------------------------------------------------------------------------------
 
@@ -83,13 +87,26 @@ function requireImplementer(ctx: Ctx, person: number): Membership {
 
 /** Private operator audit: reservations only. Not hash-chained into the public log, never exported or served. */
 export function operatorAudit(ctx: Ctx, actor: string, op: string, object: string, reason: string | null, data: Record<string, unknown>, requestId: string): void {
-  run(ctx.db, "INSERT INTO operator_audit (at, actor, op, object, reason, data, request_id) VALUES (?,?,?,?,?,?,?)",
-    iso(ctx.now()), actor, op, object, reason, JSON.stringify(data), requestId);
+  const at = iso(ctx.now());
+  const encoded = JSON.stringify(data);
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO operator_audit (at, actor, op, object, reason, data, request_id) VALUES (${at}, ${actor}, ${op}, ${object}, ${reason}, ${encoded}, ${requestId})`;
+    }),
+  );
 }
 
 export function operatorAuditEntries(ctx: Ctx): Record<string, unknown>[] {
-  return all<{ seq: number; at: string; actor: string; op: string; object: string; reason: string | null; data: string; request_id: string }>(
-    ctx.db, "SELECT * FROM operator_audit ORDER BY seq").map((r) => ({ ...r, data: parseJson(r.data, {}) }));
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ seq: number; at: string; actor: string; op: string; object: string; reason: string | null; data: string; request_id: string }>`SELECT * FROM operator_audit ORDER BY seq`;
+    }),
+  );
+  return rows.map((r) => ({ ...r, data: parseJson(r.data, {}) }));
 }
 
 // ---- reservations (maintainer control `implementer-reserve`) ------------------------------------------------
@@ -111,15 +128,28 @@ export function reserve(ctx: Ctx, by: string, body: Record<string, unknown>, rea
   if (typeof target !== "number" || !Number.isInteger(target) || target < 1) throw new ApiError("invalid-input", "person: GitHub numeric id");
   return tx(ctx.db, () => {
     if (body.unreserve === true) {
-      run(ctx.db, "DELETE FROM implementer_reservations WHERE person = ?", target);
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`DELETE FROM implementer_reservations WHERE person = ${target}`;
+        }),
+      );
       operatorAudit(ctx, by, "implementer.unreserve", `u${target}`, reason, {}, requestId);
       return { action: "implementer-reserve", person: target, reserved: false };
     }
     const scope = scopeOf(body.scope);
     const note = typeof body.note === "string" ? body.note.trim().slice(0, 1000) : "";
-    run(ctx.db, `INSERT INTO implementer_reservations (person, scope, note, by, at) VALUES (?,?,?,?,?)
-      ON CONFLICT(person) DO UPDATE SET scope = excluded.scope, note = excluded.note, by = excluded.by, at = excluded.at`,
-      target, JSON.stringify(scope), note, by, iso(ctx.now()));
+    const encodedScope = JSON.stringify(scope);
+    const at = iso(ctx.now());
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO implementer_reservations (person, scope, note, by, at) VALUES (${target}, ${encodedScope}, ${note}, ${by}, ${at})
+          ON CONFLICT(person) DO UPDATE SET scope = excluded.scope, note = excluded.note, by = excluded.by, at = excluded.at`;
+      }),
+    );
     operatorAudit(ctx, by, "implementer.reserve", `u${target}`, reason, { scope, note }, requestId);
     return { action: "implementer-reserve", person: target, scope, note, reserved: true };
   });
@@ -127,14 +157,27 @@ export function reserve(ctx: Ctx, by: string, body: Record<string, unknown>, rea
 
 /** The maintainer's own controls listing: the only response that ever contains reservations. */
 export function reservations(ctx: Ctx): { person: number; scope: string[]; note: string; by: string; at: string }[] {
-  return all<{ person: number; scope: string; note: string; by: string; at: string }>(ctx.db, "SELECT * FROM implementer_reservations ORDER BY person")
-    .map((r) => ({ ...r, scope: parseJson<string[]>(r.scope, []) }));
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ person: number; scope: string; note: string; by: string; at: string }>`SELECT * FROM implementer_reservations ORDER BY person`;
+    }),
+  );
+  return rows.map((r) => ({ ...r, scope: parseJson<string[]>(r.scope, []) }));
 }
 
 /** Accepted reservations whose roster entry is not yet in governance/implementers.yaml (the maintainer step). */
 export function pendingRoster(ctx: Ctx): { person: number; login: string | null; scope: string[]; accepted_at: string }[] {
   const onRoster = new Set((ctx.governance.implementers ?? []).map((e) => e.id));
-  return all<{ person: number; scope: string; at: string }>(ctx.db, "SELECT * FROM implementer_accepted ORDER BY person")
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ person: number; scope: string; at: string }>`SELECT * FROM implementer_accepted ORDER BY person`;
+    }),
+  );
+  return rows
     .filter((r) => !onRoster.has(r.person))
     .map((r) => ({ person: r.person, login: personRow(ctx, r.person)?.login ?? null, scope: parseJson<string[]>(r.scope, []), accepted_at: r.at }));
 }
@@ -142,7 +185,14 @@ export function pendingRoster(ctx: Ctx): { person: number; login: string | null;
 /** The quiet offer shown by /me (and the account page) to a reserved person who signed in on their own. */
 export function offerFor(ctx: Ctx, person: number): Record<string, unknown> | null {
   if (isImplementer(ctx, person)) return null;
-  const r = get<{ scope: string }>(ctx.db, "SELECT scope FROM implementer_reservations WHERE person = ?", person);
+  const r = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ scope: string }>`SELECT scope FROM implementer_reservations WHERE person = ${person}`;
+      return rows[0];
+    }),
+  );
   if (!r) return null;
   return {
     role: IMPLEMENTER_LABEL,
@@ -158,16 +208,36 @@ export function offerFor(ctx: Ctx, person: number): Record<string, unknown> | nu
 export function respond(ctx: Ctx, person: number, accept: boolean, requestId: string): Record<string, unknown> {
   return tx(ctx.db, () => {
     const p = requirePerson(ctx, person);
-    const r = get<{ scope: string }>(ctx.db, "SELECT scope FROM implementer_reservations WHERE person = ?", person);
+    const r = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ scope: string }>`SELECT scope FROM implementer_reservations WHERE person = ${person}`;
+        return rows[0];
+      }),
+    );
     if (!r) throw new ApiError("invalid-input", "not-found: no implementer invitation", undefined, 404);
-    run(ctx.db, "DELETE FROM implementer_reservations WHERE person = ?", person);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DELETE FROM implementer_reservations WHERE person = ${person}`;
+      }),
+    );
     if (!accept) {
       operatorAudit(ctx, `u${person}`, "implementer.decline", `u${person}`, null, {}, requestId);
       return { implementer: false, declined: true };
     }
     const scope = parseJson<string[]>(r.scope, []);
     const now = iso(ctx.now());
-    run(ctx.db, "INSERT OR REPLACE INTO implementer_accepted (person, scope, at) VALUES (?,?,?)", person, JSON.stringify(scope), now);
+    const encodedScope = JSON.stringify(scope);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT OR REPLACE INTO implementer_accepted (person, scope, at) VALUES (${person}, ${encodedScope}, ${now})`;
+      }),
+    );
     operatorAudit(ctx, `u${person}`, "implementer.accept", `u${person}`, null, { scope }, requestId);
     // The role is public from this moment (the person chose it). The reservation note never is.
     appendAudit(ctx.db, {
@@ -222,17 +292,31 @@ function insertEntry(ctx: Ctx, input: Omit<EntryRow, "id" | "at" | "version" | "
   const at = iso(ctx.now());
   let version = 1;
   if (e.supersedes) {
-    const prior = get<EntryRow>(ctx.db, "SELECT * FROM implementer_entries WHERE id = ?", e.supersedes);
+    const supersedesId = e.supersedes;
+    const { prior, newer } = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const priorRows = yield* sql<EntryRow>`SELECT * FROM implementer_entries WHERE id = ${supersedesId}`;
+        const newerRows = yield* sql<{ id: string }>`SELECT id FROM implementer_entries WHERE supersedes = ${supersedesId}`;
+        return { prior: priorRows[0], newer: newerRows[0] };
+      }),
+    );
     if (!prior || prior.kind !== e.kind || prior.subject !== e.subject) throw new ApiError("invalid-input", "supersedes: an earlier entry of the same kind on the same subject");
     if (prior.author !== e.author) throw new ApiError("not-eligible", "supersedes: only your own entries; you cannot edit anyone else's");
-    const newer = get<{ id: string }>(ctx.db, "SELECT id FROM implementer_entries WHERE supersedes = ?", e.supersedes);
     if (newer) throw new ApiError("invalid-input", `supersedes: ${e.supersedes} already has a newer version (${newer.id})`);
     version = prior.version + 1;
   }
   const id = nextId(ctx, prefix);
   const row: EntryRow = { ...e, id, version, at };
-  run(ctx.db, "INSERT INTO implementer_entries (id, kind, subject, author, version, supersedes, category, body, link, round_task, why, at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-    id, row.kind, row.subject, row.author, row.version, row.supersedes, row.category, row.body, row.link, row.round_task, row.why, at);
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO implementer_entries (id, kind, subject, author, version, supersedes, category, body, link, round_task, why, at)
+        VALUES (${id}, ${row.kind}, ${row.subject}, ${row.author}, ${row.version}, ${row.supersedes}, ${row.category}, ${row.body}, ${row.link}, ${row.round_task}, ${row.why}, ${at})`;
+    }),
+  );
   appendAudit(ctx.db, {
     at, actor: `u${e.author}`, op: e.kind === "question" ? QUESTION_OP : `implementer.${e.kind}`, object: id, prior_state: e.supersedes, new_state: e.subject, request_id: requestId,
     data: { kind: row.kind, subject: row.subject, author: row.author, version, supersedes: row.supersedes, category: row.category, body: row.body, link: row.link, round_task: row.round_task, ...(row.why !== null ? { why: row.why } : {}) },
@@ -275,7 +359,16 @@ function secondLookSpec(ctx: Ctx, f: FindingFrontMatter, round: number, restore?
 /** Rebuild (REQ-614): second-look rounds are not derivable from the repo, so restore them from their audit entry. */
 export function restoreSecondLook(ctx: Ctx, taskId: string, data: Record<string, unknown>): void {
   const subject = String(data.subject ?? "");
-  if (!subject.endsWith(SECOND_LOOK_SUFFIX) || get(ctx.db, "SELECT id FROM tasks WHERE id = ?", taskId)) return;
+  if (!subject.endsWith(SECOND_LOOK_SUFFIX)) return;
+  const exists = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ id: string }>`SELECT id FROM tasks WHERE id = ${taskId}`;
+      return rows.length > 0;
+    }),
+  );
+  if (exists) return;
   const f = ctx.repo?.findings.find((b) => b.finding.data.id === subject.slice(0, -SECOND_LOOK_SUFFIX.length))?.finding.data;
   if (!f) return;
   ensureSynthetic(ctx, secondLookSpec(ctx, f, Number(data.round ?? 1), { id: taskId, available_at: String(data.available_at ?? iso(ctx.now())) }), "rebuild", "system:rebuild");
@@ -283,7 +376,15 @@ export function restoreSecondLook(ctx: Ctx, taskId: string, data: Record<string,
 
 /** Second-look rounds on a finding (synthetic tasks `<FND>#second-look`, round 1, 2, ...). */
 function secondLookTasks(ctx: Ctx, finding: string): TaskRow[] {
-  return all<TaskRow>(ctx.db, "SELECT * FROM tasks WHERE synthetic = 1 AND subject = ? ORDER BY subject_round", `${finding}${SECOND_LOOK_SUFFIX}`);
+  const subject = `${finding}${SECOND_LOOK_SUFFIX}`;
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<TaskRow>`SELECT * FROM tasks WHERE synthetic = 1 AND subject = ${subject} ORDER BY subject_round`;
+    }),
+  );
+  return [...rows];
 }
 function openRound(ctx: Ctx, finding: string): TaskRow | undefined {
   // Open = still taking or holding reviewers. `awaiting-outcome` (all slots fulfilled) and `done` are closed.
@@ -358,13 +459,14 @@ export function askPolicy(ctx: Ctx, k: AskKind): AskPolicy {
   return { ...k.defaults, ...(p ?? {}) };
 }
 
-function askSpec(ctx: Ctx, k: AskKind, e: Pick<EntryRow, "id" | "author" | "body" | "link">, restore?: SynthSpec["restore"]): SynthSpec {
+function askSpec(ctx: Ctx, k: AskKind, e: Pick<EntryRow, "id" | "author" | "body" | "link" | "subject">, restore?: SynthSpec["restore"]): SynthSpec {
   const pol = askPolicy(ctx, k);
   return {
     restore, kind: "lead-research", subject: `${e.id}${k.suffix}`, round: 1, title: `${k.titlePrefix}: ${e.id}`, slots: pol.auto_task_slots, badgeSlots: 0,
     minTier: "T1", track: "general", authors: [e.author], severity: null, targets: e.link ? e.link.split(",") : [], baseline: ctx.repo?.baselineCurrent ?? "R1",
     priority: k.priority ? k.priority(ctx, e.author) : pol.priority, scope: k.scope(e.id),
     deliverable: "A finding (findings/<FND>/finding.md) or a null result (graveyard/GRV-<id>.md) answering the question",
+    unwindowed: !String(e.subject ?? "").startsWith("sourcing:"),
   };
 }
 
@@ -388,11 +490,27 @@ const ASK_KINDS: readonly AskKind[] = [FOCUS_ASK, QUESTION_ASK];
 export function restoreAskTask(ctx: Ctx, taskId: string, data: Record<string, unknown>): void {
   const subject = String(data.subject ?? "");
   const k = ASK_KINDS.find((x) => subject.endsWith(x.suffix));
-  if (!k || get(ctx.db, "SELECT id FROM tasks WHERE id = ?", taskId)) return;
-  const e = get<EntryRow>(ctx.db, "SELECT * FROM implementer_entries WHERE id = ? AND kind = ?", subject.slice(0, -k.suffix.length), k.kind);
-  if (!e) return;
+  if (!k) return;
+  const entryId = subject.slice(0, -k.suffix.length);
+  const { exists, entry: e } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const taskRows = yield* sql<{ id: string }>`SELECT id FROM tasks WHERE id = ${taskId}`;
+      if (taskRows.length > 0) return { exists: true, entry: undefined };
+      const entryRows = yield* sql<EntryRow>`SELECT * FROM implementer_entries WHERE id = ${entryId} AND kind = ${k.kind}`;
+      return { exists: false, entry: entryRows[0] };
+    }),
+  );
+  if (exists || !e) return;
   ensureSynthetic(ctx, askSpec(ctx, k, e, { id: taskId, available_at: String(data.available_at ?? iso(ctx.now())) }), "rebuild", "system:rebuild");
-  run(ctx.db, "UPDATE implementer_entries SET round_task = ? WHERE id = ?", taskId, e.id);
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE implementer_entries SET round_task = ${taskId} WHERE id = ${e.id}`;
+    }),
+  );
 }
 
 /**
@@ -401,7 +519,14 @@ export function restoreAskTask(ctx: Ctx, taskId: string, data: Record<string, un
  */
 export function asksToday(ctx: Ctx, k: AskKind, person: number): number {
   const day = iso(ctx.now()).slice(0, 10);
-  return get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM implementer_entries WHERE kind = ? AND author = ? AND round_task IS NOT NULL AND substr(at, 1, 10) = ? AND subject NOT LIKE 'sourcing:%'", k.kind, person, day)?.n ?? 0;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM implementer_entries WHERE kind = ${k.kind} AND author = ${person} AND round_task IS NOT NULL AND substr(at, 1, 10) = ${day} AND subject NOT LIKE 'sourcing:%'`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
 }
 
 export interface AskInput { title: string; question: string; why?: string | null; targets: string[]; subject: string }
@@ -428,8 +553,21 @@ export function storeAsk(ctx: Ctx, k: AskKind, person: number, input: AskInput, 
 export function openAskTask(ctx: Ctx, k: AskKind, e: EntryRow, requestId: string, actor: string): string {
   const spec = askSpec(ctx, k, e);
   ensureSynthetic(ctx, spec, requestId, actor);
-  const task = (get<{ id: string }>(ctx.db, "SELECT id FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ?", spec.subject) as { id: string }).id;
-  run(ctx.db, "UPDATE implementer_entries SET round_task = ? WHERE id = ?", task, e.id);
+  const task = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ id: string }>`SELECT id FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ${spec.subject}`;
+      return (rows[0] as { id: string }).id;
+    }),
+  );
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE implementer_entries SET round_task = ${task} WHERE id = ${e.id}`;
+    }),
+  );
   return task;
 }
 
@@ -499,22 +637,154 @@ export interface EntryView {
   body: Envelope;
 }
 
-function entryView(ctx: Ctx, r: EntryRow, b = newBoundary()): EntryView {
-  const ctxDb = ctx.db;
-  const newer = get<{ id: string }>(ctxDb, "SELECT id FROM implementer_entries WHERE supersedes = ?", r.id)?.id ?? null;
-  return {
-    id: r.id, label: r.kind === "verified-fixed" ? "Maintainer" : IMPLEMENTER_LABEL, kind: r.kind, subject: r.subject, author: r.author,
-    author_login: get<{ login: string }>(ctxDb, "SELECT login FROM people WHERE id = ?", r.author)?.login ?? null,
-    version: r.version, supersedes: r.supersedes, superseded_by: newer, category: r.category, link: r.link, round_task: r.round_task, at: r.at,
-    body: envelope(r.body, r.id, r.author, b),
-  };
-}
-export function allEntries(ctx: Ctx, where = "1 = 1", ...params: (string | number)[]): EntryView[] {
-  return entriesWith(ctx, newBoundary(), where, ...params); // one boundary per response
+/** Closed filter union for reading `implementer_entries` via `effect/sql` without raw SQL interpolation. */
+export type ImplementerEntryFilter =
+  | { readonly kind: "all" }
+  | { readonly kind: "implementer-only" }
+  | { readonly kind: "entry-kind"; readonly entryKind: EntryKind }
+  | { readonly kind: "subject"; readonly subject: string }
+  | { readonly kind: "id"; readonly id: string };
+
+/**
+ * Closed compatibility filter literals for callers not yet migrated to `ImplementerEntryFilter`.
+ * Never interpolated into SQL; each literal maps exhaustively to a typed `ImplementerEntryFilter`.
+ */
+export type LegacyEntryFilterLiteral =
+  | "1 = 1"
+  | typeof IMPLEMENTER_ONLY
+  | "kind = 'focus'"
+  | "kind = 'context'";
+
+const ImplementerEntryRow = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.Literals(ENTRY_KINDS),
+  subject: Schema.String,
+  author: Schema.Int,
+  author_login: Schema.NullOr(Schema.String),
+  version: Schema.Int,
+  supersedes: Schema.NullOr(Schema.String),
+  superseded_by: Schema.NullOr(Schema.String),
+  category: Schema.NullOr(Schema.String),
+  body: Schema.String,
+  link: Schema.NullOr(Schema.String),
+  round_task: Schema.NullOr(Schema.String),
+  at: Schema.String,
+});
+
+type ImplementerEntryRow = typeof ImplementerEntryRow.Type;
+
+const decodeImplementerEntryRows = decodeSqlRows(ImplementerEntryRow);
+
+function normalizeEntryFilter(filter: ImplementerEntryFilter | LegacyEntryFilterLiteral): ImplementerEntryFilter {
+  if (typeof filter === "string") {
+    switch (filter) {
+      case "1 = 1":
+        return { kind: "all" };
+      case IMPLEMENTER_ONLY:
+        return { kind: "implementer-only" };
+      case "kind = 'focus'":
+        return { kind: "entry-kind", entryKind: "focus" };
+      case "kind = 'context'":
+        return { kind: "entry-kind", entryKind: "context" };
+      default:
+        throw new TypeError("ImplementerEntryFilter: unsupported filter");
+    }
+  }
+  switch (filter.kind) {
+    case "all":
+    case "implementer-only":
+      return filter;
+    case "entry-kind":
+      if (!(ENTRY_KINDS as readonly string[]).includes(filter.entryKind)) {
+        throw new TypeError("ImplementerEntryFilter: unsupported entry kind");
+      }
+      return filter;
+    case "subject":
+    case "id":
+      return filter;
+    default:
+      throw new TypeError("ImplementerEntryFilter: unsupported filter");
+  }
 }
 
-export function entriesWith(ctx: Ctx, boundary: string, where = "1 = 1", ...params: (string | number)[]): EntryView[] {
-  return all<EntryRow>(ctx.db, `SELECT * FROM implementer_entries WHERE ${where} ORDER BY at, id`, ...params).map((r) => entryView(ctx, r, boundary));
+function entryWhereFragment(sql: SqlClient.SqlClient, filter: ImplementerEntryFilter) {
+  switch (filter.kind) {
+    case "all":
+      return sql.literal("");
+    case "implementer-only":
+      return sql`WHERE e.kind != 'question'`;
+    case "entry-kind":
+      return sql`WHERE e.kind = ${filter.entryKind}`;
+    case "subject":
+      return sql`WHERE e.subject = ${filter.subject}`;
+    case "id":
+      return sql`WHERE e.id = ${filter.id}`;
+  }
+}
+
+function toEntryView(r: ImplementerEntryRow, boundary: string): EntryView {
+  return {
+    id: r.id,
+    label: r.kind === "verified-fixed" ? "Maintainer" : IMPLEMENTER_LABEL,
+    kind: r.kind,
+    subject: r.subject,
+    author: r.author,
+    author_login: r.author_login,
+    version: r.version,
+    supersedes: r.supersedes,
+    superseded_by: r.superseded_by,
+    category: r.category,
+    link: r.link,
+    round_task: r.round_task,
+    at: r.at,
+    body: envelope(r.body, r.id, r.author, boundary),
+  };
+}
+
+/**
+ * Read public implementer entries with author login and superseding entry ID in a single SQL query.
+ * Rows are ordered deterministically by `(at, id)` and share the caller's untrusted envelope boundary.
+ */
+export const readImplementerEntries = Effect.fn("Implementers.readEntries")(function* (
+  filter: ImplementerEntryFilter = { kind: "all" },
+  boundary: string = newBoundary(),
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const where = entryWhereFragment(sql, normalizeEntryFilter(filter));
+  const rows = yield* decodeImplementerEntryRows(yield* sql`
+    SELECT e.id, e.kind, e.subject, e.author, p.login AS author_login, e.version,
+           e.supersedes, newer.id AS superseded_by, e.category, e.body, e.link, e.round_task, e.at
+    FROM implementer_entries e
+    LEFT JOIN implementer_entries newer ON newer.supersedes = e.id
+    LEFT JOIN people p ON p.id = e.author
+    ${where}
+    ORDER BY e.at, e.id
+  `);
+  return rows.map((row) => toEntryView(row, boundary));
+});
+
+function entryView(ctx: Ctx, r: EntryRow, b = newBoundary()): EntryView {
+  const rows = runSqlRead(ctx.db, readImplementerEntries({ kind: "id", id: r.id }, b));
+  const view = rows[0];
+  if (!view) throw new Error("Implementers.entryView: entry not found");
+  return view;
+}
+
+/** Read public implementer entries with one fresh untrusted envelope boundary per response. */
+export function allEntries(
+  ctx: Ctx,
+  filter: ImplementerEntryFilter | LegacyEntryFilterLiteral = { kind: "all" },
+): EntryView[] {
+  return entriesWith(ctx, newBoundary(), filter); // one boundary per response
+}
+
+/** Read public implementer entries sharing the caller's untrusted envelope boundary. */
+export function entriesWith(
+  ctx: Ctx,
+  boundary: string,
+  filter: ImplementerEntryFilter | LegacyEntryFilterLiteral = { kind: "all" },
+): EntryView[] {
+  return runSqlRead(ctx.db, readImplementerEntries(normalizeEntryFilter(filter), boundary));
 }
 
 /** Fix status beside the review outcome: reported → implementer context → addressed upstream → verified fixed. */
@@ -527,7 +797,7 @@ export function fixStatus(entries: EntryView[]): "reported" | "implementer-conte
 
 /** Everything implementer-related on one subject (finding or review): the labelled section of the finding page. */
 export function subjectView(ctx: Ctx, subject: string, boundary = newBoundary()) {
-  const entries = entriesWith(ctx, boundary, "subject = ?", subject);
+  const entries = entriesWith(ctx, boundary, { kind: "subject", subject });
   const rounds = secondLookTasks(ctx, subject).map((t) => ({ task: t.id, round: t.subject_round, state: liveState(ctx, t), opened_at: t.imported_at }));
   return {
     subject, label: IMPLEMENTER_LABEL, fix_status: fixStatus(entries), outcome_unchanged: true,
@@ -541,18 +811,24 @@ export function subjectView(ctx: Ctx, subject: string, boundary = newBoundary())
 
 /** Snapshot section (public, same data as the API): every entry and the public roster. */
 export function snapshotSection(ctx: Ctx) {
-  const people = new Set<number>([...activeImplementers(ctx.governance, ctx.now()).map((e) => e.id),
-    ...all<{ person: number }>(ctx.db, "SELECT person FROM implementer_accepted").map((r) => r.person)]);
+  const acceptedRows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ person: number }>`SELECT person FROM implementer_accepted`;
+    }),
+  );
+  const people = new Set<number>([...activeImplementers(ctx.governance, ctx.now()).map((e) => e.id), ...acceptedRows.map((r) => r.person)]);
   return {
     roster: [...people].sort((a, b) => a - b).map((id) => ({ id, login: personRow(ctx, id)?.login ?? (ctx.governance.implementers ?? []).find((e) => e.id === id)?.login ?? null, ...publicMembership(ctx, id) })),
-    entries: allEntries(ctx, IMPLEMENTER_ONLY),
+    entries: allEntries(ctx, { kind: "implementer-only" }),
   };
 }
 
 /** Context IDs on a subject that a review must acknowledge (latest versions created before `before`). */
 export function contextIndex(ctx: Ctx): Record<string, { id: string; at: string; superseded_by: string | null }[]> {
   const out: Record<string, { id: string; at: string; superseded_by: string | null }[]> = {};
-  for (const e of allEntries(ctx, "kind = 'context'")) (out[e.subject] ??= []).push({ id: e.id, at: e.at, superseded_by: e.superseded_by });
+  for (const e of allEntries(ctx, { kind: "entry-kind", entryKind: "context" })) (out[e.subject] ??= []).push({ id: e.id, at: e.at, superseded_by: e.superseded_by });
   return out;
 }
 
@@ -572,12 +848,21 @@ export function watchItems(ctx: Ctx, scope: string[]): WatchItem[] {
     items.push({ id: f.id, kind: "finding", title: String(f.title ?? f.id), link: `/findings/${f.id}/`, at: String(f.updated ?? f.created ?? ""), subject: f.id });
     for (const r of b.reviews) items.push({ id: r.data.id, kind: "review", title: `Review ${r.data.id} of ${f.id}`, link: `/findings/${f.id}/#${r.data.id}`, at: String(r.data.created ?? ""), subject: f.id });
   }
-  for (const e of allEntries(ctx, IMPLEMENTER_ONLY)) {
+  for (const e of allEntries(ctx, { kind: "implementer-only" })) {
     if (subjects.has(e.subject) || (e.kind === "focus" && scope.includes(e.subject))) {
       items.push({ id: e.id, kind: `implementer-${e.kind}`, title: `${IMPLEMENTER_LABEL} ${e.kind} on ${e.subject}`, link: `/api/v1/implementer/subjects/${encodeURIComponent(e.subject)}`, at: e.at, subject: e.subject });
     }
   }
-  for (const i of ctx.repo ? (all<{ id: string; at: string }>(ctx.db, "SELECT id, received_at AS at FROM intake WHERE state != 'redacted' ORDER BY id")) : []) {
+  const intakeRows = ctx.repo
+    ? runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{ id: string; at: string }>`SELECT id, received_at AS at FROM intake WHERE state != 'redacted' ORDER BY id`;
+        }),
+      )
+    : [];
+  for (const i of intakeRows) {
     if (subjects.has(i.id)) items.push({ id: `intake:${i.id}`, kind: "intake", title: `Unmerged intake ${i.id}`, link: `/findings/${i.id}/`, at: i.at, subject: i.id });
   }
   return items.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.id.localeCompare(b.id)));
